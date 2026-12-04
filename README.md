@@ -22,6 +22,7 @@ Answer `y` to add the marketplace, then choose a scope.
 - `/kanban pane`: draw the board in a side pane.
 - `/kanban notify on|off`: send a notification when a card or a ticket needs you.
 - `/kanban clear`: empty the board and the closed tickets.
+- `/kanban open ABC-123 Title of the ticket [-- prompt]`: open a Herdr tab for a ticket in this workspace, in the folder of this session. The tab has a shell on the left and Claude on the right. The prompt goes to Claude as typed input, never through a shell. A ticket that has a tab already gets that tab focused.
 
 Claude updates the board through its `board` tool. A prompt with no plan shows as one line.
 
@@ -46,6 +47,7 @@ A project describes its ticket skill and its review skills in `.claude/kanban.js
 - `ticketSkill`: the skill whose start seeds the phases, for example `/ticket ABC-123`.
 - `ticketPhases`: the cards to seed. The first one starts in Doing. `parent` nests a phase under another. `hint` tells Claude what to do with the card; `{card}` stands for its id.
 - `reviewSkills`: the skills that review a change. A phase `review-<skill>` is the card of that skill.
+- `launchPrompt`: the prompt that `/kanban open` gives Claude when you type none, for example `"/ticket {id}"`. `{id}` and `{title}` stand for the ticket's. Default: no prompt.
 
 ## Ticket tabs in Herdr
 

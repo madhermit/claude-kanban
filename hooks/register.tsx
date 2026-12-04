@@ -5,7 +5,7 @@ import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, Vie
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { SETTLED_READS, answerTicket, findPane, focusTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, findPane, focusTab, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -243,6 +243,21 @@ function answerEnd(plain: string) {
   if (/[.!?]\s$/.test(plain.slice(-FEED_CHARS - 1, 1 - FEED_CHARS))) return `…${tail}`
   const sentence = /[.!?]\s+(?=\S)/.exec(tail.slice(0, 160))
   return `…${sentence ? tail.slice(sentence.index + sentence[0].length) : tail}`
+}
+
+// `/kanban open ABC-123 Title of the ticket -- prompt`: a Herdr tab for the ticket in this
+// workspace, in the folder of this session. Without `-- prompt`, the workflow's launch prompt.
+const OPEN_USAGE = 'Usage: /kanban open ABC-123 Title of the ticket [-- prompt for its agent]. The first " -- " starts the prompt.'
+async function openCommand($: EngineInterface, args: string) {
+  const [head = '', ...rest] = args.split(/\s+--\s+|\s+--$/)
+  const m = /^([A-Za-z][A-Za-z0-9]*-\d+)\s+(\S.*)$/.exec(head.trim())
+  if (!m) return OPEN_USAGE
+  const id = (m[1] ?? '').toUpperCase()
+  const title = (m[2] ?? '').trim()
+  const flow = await readWorkflow($)
+  const typed = rest.join(' -- ').trim()
+  const prompt = typed || flow.launchPrompt.replaceAll('{id}', id).replaceAll('{title}', title)
+  return openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
 }
 
 // Keeps the last read of each closed ticket, the newest first.
@@ -784,7 +799,7 @@ export const register: Register = (on, options) => {
     })
     await $.command.register({
       name: 'kanban',
-      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear',
+      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket)',
     })
     await syncSession($)
     // A reload drops the timer of a save not yet made.
@@ -833,6 +848,7 @@ export const register: Register = (on, options) => {
     }
     const arg = e.args.trim()
     const [word, value] = arg.split(/\s+/)
+    if (word === 'open') return { text: await openCommand($, arg.slice(4).trim()) }
     if (word === 'notify') {
       const isOn = value === 'on' ? true : value === 'off' ? false : !(await read($, view)).notify
       if (isOn !== (await read($, view)).notify) await toggleNotify($)

@@ -20,9 +20,16 @@ export type Workflow = {
   ticketPhases: Phase[]
   /** The skills that review a change. A phase `review-<skill>` is the card of each. */
   reviewSkills: string[]
+  /** The prompt that `/kanban open` gives Claude in a ticket's tab when none is typed. `{id}` and `{title}` stand for the ticket's. */
+  launchPrompt: string
 }
 
-const DEFAULT: Workflow = { ticketSkill: 'ticket', ticketPhases: [], reviewSkills: ['code-review', 'simplify', 'security-review'] }
+const DEFAULT: Workflow = {
+  ticketSkill: 'ticket',
+  ticketPhases: [],
+  reviewSkills: ['code-review', 'simplify', 'security-review'],
+  launchPrompt: '',
+}
 
 // Read again at each use, so that an edit to the file applies at once.
 export async function readWorkflow($: EngineInterface): Promise<Workflow> {
@@ -32,7 +39,14 @@ export async function readWorkflow($: EngineInterface): Promise<Workflow> {
     const text = await $.fs.read(path).catch(() => undefined)
     if (text === undefined) continue
     try {
-      return { ...DEFAULT, ...(JSON.parse(String(text)) as Partial<Workflow>) }
+      const file = (JSON.parse(String(text)) ?? {}) as Partial<Workflow>
+      // A value of the wrong type keeps its default.
+      const isLike = (key: string, value: unknown) =>
+        Object.hasOwn(DEFAULT, key) &&
+        Array.isArray(value) === Array.isArray(DEFAULT[key as keyof Workflow]) &&
+        typeof value === typeof DEFAULT[key as keyof Workflow]
+      const keep = Object.fromEntries(Object.entries(file).filter(([key, value]) => isLike(key, value)))
+      return { ...DEFAULT, ...keep }
     } catch {
       await $.ui.toast(`kanban: ${path} is not valid JSON`)
       return DEFAULT

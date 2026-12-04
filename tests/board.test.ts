@@ -1214,3 +1214,83 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   await ui.unmount()
   expect(notified).toEqual(['ABC-2 needs you: Which lane?', 'ABC-8 needs you'])
 })
+
+test('/kanban open makes a tab for a ticket in this workspace, with a shell and its agent', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h', CLAUDE_CONFIG_DIR: '/h/.claude-work' })
+  on('session.cwd', async () => ({ value: '/repo' }) as never)
+  let flow: object | undefined
+  on('fs.read', async (_, e) => {
+    if (flow && e.path === '/repo/.claude/kanban.json') return { value: JSON.stringify(flow) } as never
+    throw new Error('missing')
+  })
+  let tabs = [
+    { tab_id: 'w1:t1', workspace_id: 'w1', label: 'commander' },
+    { tab_id: 'w1:t2', workspace_id: 'w1', label: '#45 ABC-2: Fix the page' },
+    { tab_id: 'w2:t3', workspace_id: 'w2', label: 'ABC-7: Other workspace' },
+  ]
+  // What herdr answers to `agent start` and `pane split`: a reply, or an error.
+  let started: object = { result: {} }
+  let split: object = { result: { pane: { pane_id: 'w1:p9' } } }
+  const ran: string[][] = []
+  on('process.run', async (_, e) => {
+    const argv = [...e.argv]
+    ran.push(argv)
+    const [, noun, verb] = argv
+    const out =
+      noun === 'tab' && verb === 'list' ? { result: { tabs } }
+      : noun === 'tab' && verb === 'create' ? { result: { root_pane: { pane_id: 'w1:p8' }, tab: { tab_id: 'w1:t9' } } }
+      : noun === 'pane' && verb === 'split' ? split
+      : noun === 'agent' && verb === 'start' ? started
+      : { result: {} }
+    const isError = 'error' in out
+    return { value: { exitCode: isError ? 1 : 0, stdout: JSON.stringify(out), stderr: '' } } as never
+  })
+  const open = async (args: string) => (ran.length = 0, String((await $.command.run({ command: 'kanban', args: `open ${args}` } as never)).text))
+  const env = ['--env', 'CLAUDE_CONFIG_DIR=/h/.claude-work']
+
+  expect(await open("abc-12 Fix the user's login -- /ticket ABC-12")).toBe("Opened ABC-12: Fix the user's login in tab w1:t9, with: /ticket ABC-12")
+  expect(ran.slice(1)).toEqual([
+    ['herdr', 'tab', 'create', '--workspace', 'w1', '--cwd', '/repo', '--label', "ABC-12: Fix the user's login", '--no-focus', ...env],
+    ['herdr', 'pane', 'split', 'w1:p8', '--direction', 'right', '--cwd', '/repo', '--no-focus', ...env],
+    ['herdr', 'agent', 'start', 'abc-12', '--kind', 'claude', '--pane', 'w1:p9', '--timeout', '60000'],
+    ['herdr', 'agent', 'prompt', 'w1:p9', '/ticket ABC-12'],
+  ])
+  // A prompt goes to Claude as one argument, never through a shell; a backslash at its end goes.
+  await open("ABC-11 Quotes -- x\\'; echo INJECTED # it's \\")
+  expect(ran.at(-1)).toEqual(['herdr', 'agent', 'prompt', 'w1:p9', "x\\'; echo INJECTED # it's"])
+  expect(ran.flat().some(a => a.includes('INJECTED') && a !== "x\\'; echo INJECTED # it's")).toBe(false)
+  // With no prompt typed, the workflow's launch prompt; with none, or one of the wrong type, no prompt.
+  flow = { launchPrompt: 'Plan {id}: {title}' }
+  await open('ABC-13 Add the export')
+  expect(ran.at(-1)).toEqual(['herdr', 'agent', 'prompt', 'w1:p9', 'Plan ABC-13: Add the export'])
+  flow = { launchPrompt: '/ticket {id} \\\n' }
+  await open('ABC-20 Ends in a backslash')
+  expect(ran.at(-1)).toEqual(['herdr', 'agent', 'prompt', 'w1:p9', '/ticket ABC-20'])
+  flow = { launchPrompt: null }
+  expect(await open('ABC-14 Quiet start')).toBe('Opened ABC-14: Quiet start in tab w1:t9.')
+  expect(ran.at(-1)?.slice(1, 3)).toEqual(['agent', 'start'])
+  // A Claude that waits for the person, or that did not start in time, keeps its tab, and the
+  // person gets the prompt to send. A failure before the agent's pane exists closes the tab.
+  started = { error: { code: 'agent_not_ready', message: 'blocked during startup' } }
+  expect(await open('ABC-15 Trust it -- go')).toBe('Opened ABC-15: Trust it in tab w1:t9, but Claude waits for you there (for example, to trust the folder). Send it this prompt yourself: go')
+  started = { error: { code: 'timeout', message: 'timed out' } }
+  expect(await open('ABC-19 Slow start')).toBe('Opened ABC-19: Slow start in tab w1:t9, but Claude did not start: timed out.')
+  expect(ran.some(a => a[2] === 'close' || a[2] === 'prompt')).toBe(false)
+  started = { result: {} }
+  split = { error: { code: 'pane_not_found', message: 'no such pane' } }
+  expect(await open('ABC-16 Broken split')).toBe('Herdr refused: no such pane')
+  expect(ran.at(-1)).toEqual(['herdr', 'tab', 'close', 'w1:t9'])
+  split = { result: { pane: { pane_id: 'w1:p9' } } }
+  // A ticket with a tab in any workspace gets it focused: herdr names each agent once.
+  expect(await open('ABC-2 Fix the page')).toBe('ABC-2 has a tab already (w1:t2). Herdr shows it now.')
+  expect(ran.at(-1)).toEqual(['herdr', 'tab', 'focus', 'w1:t2'])
+  expect(await open('ABC-7 Other workspace')).toBe('ABC-7 has a tab already (w2:t3). Herdr shows it now.')
+  expect(ran.some(a => a[2] === 'create')).toBe(false)
+  // No title, or a session in a ticket's own tab, opens nothing.
+  expect(await open('ABC-17')).toMatch(/^Usage: \/kanban open/)
+  tabs = tabs.map(t => (t.tab_id === 'w1:t1' ? { ...t, label: 'ABC-1: Own ticket' } : t))
+  expect(await open('ABC-18 Nested')).toBe('This tab belongs to a ticket. Open tickets from the session that launches them.')
+  expect(ran.some(a => a[2] === 'create')).toBe(false)
+})

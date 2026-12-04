@@ -148,6 +148,81 @@ export async function focusTab($: EngineInterface, tab: string) {
   await $.process.run(['herdr', 'tab', 'focus', tab], { timeoutMs: 5000 })
 }
 
+type HerdrReply = {
+  result?: { root_pane?: { pane_id: string }; tab?: { tab_id: string }; pane?: { pane_id: string }; tabs?: HerdrTab[] }
+  error?: { code?: string; message?: string }
+}
+
+// Runs a herdr command and reads its JSON reply. A failed command, or a reply with an error,
+// throws with herdr's message and code.
+async function herdr($: EngineInterface, argv: string[], timeoutMs = 5000): Promise<HerdrReply> {
+  const ran = await $.process.run(['herdr', ...argv], { timeoutMs })
+  let reply: HerdrReply = {}
+  try {
+    reply = (JSON.parse(ran.stdout || '{}') as HerdrReply | null) ?? {}
+  } catch {
+    // A reply that is not JSON: the exit code decides.
+  }
+  if (ran.exitCode !== 0 || reply.error) {
+    throw Object.assign(new Error(reply.error?.message ?? (ran.stderr.trim() || `herdr ${argv.slice(0, 2).join(' ')} failed`)), {
+      code: reply.error?.code,
+    })
+  }
+  return reply
+}
+
+// Opens a tab for a ticket in this pane's workspace, "ABC-123: Title": a shell on the left and
+// Claude on the right, named after the ticket. A prompt goes to Claude as typed input, never
+// through a shell: herdr quotes for sh, and fish reads those quotes in a different way. A ticket
+// that has a tab already gets that tab focused. Returns what happened, for the person.
+export async function openTicketTab($: EngineInterface, ticket: { id: string; title: string; cwd: string; prompt: string }) {
+  const here = await findPane($)
+  if (!here?.workspace) return 'Run /kanban open in a Claude Code session inside Herdr.'
+  const configDir = await $.env.get('CLAUDE_CONFIG_DIR')
+  const env = configDir ? ['--env', `CLAUDE_CONFIG_DIR=${configDir}`] : []
+  const label = `${ticket.id}: ${ticket.title}`
+  let tab: string | undefined
+  try {
+    const tabs = (await herdr($, ['tab', 'list'])).result?.tabs ?? []
+    if (TICKET_TAB.test(tabs.find(t => t.tab_id === here.tab)?.label ?? '')) {
+      return 'This tab belongs to a ticket. Open tickets from the session that launches them.'
+    }
+    // Herdr names each agent once in all workspaces, so a ticket open in any workspace is open.
+    const open = tabs.find(t => ticketLabel(t.label).id === ticket.id)
+    if (open) {
+      await herdr($, ['tab', 'focus', open.tab_id])
+      return `${ticket.id} has a tab already (${open.tab_id}). Herdr shows it now.`
+    }
+    const made = await herdr($, ['tab', 'create', '--workspace', here.workspace, '--cwd', ticket.cwd, '--label', label, '--no-focus', ...env])
+    tab = made.result?.tab?.tab_id
+    const shell = made.result?.root_pane?.pane_id
+    if (!tab || !shell) throw new Error('Herdr made no tab.')
+    const agent = (await herdr($, ['pane', 'split', shell, '--direction', 'right', '--cwd', ticket.cwd, '--no-focus', ...env])).result?.pane?.pane_id
+    if (!agent) throw new Error('Herdr made no pane for the agent.')
+    // From here each failure returns and keeps the tab: Claude can still be starting, or wait for the person.
+    // Claude reads a backslash at the end of a line as "go on to the next line".
+    const prompt = ticket.prompt.trim().replace(/\\+$/, '').trim()
+    const left = prompt ? ` Send it this prompt yourself: ${prompt}` : ''
+    try {
+      await herdr($, ['agent', 'start', ticket.id.toLowerCase(), '--kind', 'claude', '--pane', agent, '--timeout', '60000'], 70_000)
+    } catch (error) {
+      const waits = (error as { code?: string }).code === 'agent_not_ready'
+      return `Opened ${label} in tab ${made.result?.tab?.tab_id}, but ${waits ? 'Claude waits for you there (for example, to trust the folder)' : `Claude did not start: ${(error as Error).message}`}.${left}`
+    }
+    if (!prompt) return `Opened ${label} in tab ${made.result?.tab?.tab_id}.`
+    try {
+      await herdr($, ['agent', 'prompt', agent, prompt])
+    } catch (error) {
+      return `Opened ${label} in tab ${made.result?.tab?.tab_id}, but the prompt did not go: ${(error as Error).message}`
+    }
+    return `Opened ${label} in tab ${made.result?.tab?.tab_id}, with: ${prompt}`
+  } catch (error) {
+    // A tab with no agent would stand for the ticket and block the next try.
+    if (tab) await herdr($, ['tab', 'close', tab]).catch(() => undefined)
+    return `Herdr refused: ${(error as Error).message}`
+  }
+}
+
 // The dialog open at the bottom of an agent's screen: from the second rule line above its footer
 // to the footer. Only Claude Code's question dialog ends with "Enter to select"; a permission
 // prompt, where `1` is Yes, does not. Empty when no question dialog is open.
