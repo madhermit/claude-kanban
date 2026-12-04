@@ -252,13 +252,21 @@ async function openCommand($: EngineInterface, args: string) {
   const [head = '', ...rest] = args.split(/\s+--\s+|\s+--$/)
   const m = /^([A-Za-z][A-Za-z0-9]*-\d+)\s+(\S.*)$/.exec(head.trim())
   if (!m) return OPEN_USAGE
-  const id = (m[1] ?? '').toUpperCase()
-  const title = (m[2] ?? '').trim()
+  return openTicket($, m[1] ?? '', m[2] ?? '', rest.join(' -- '))
+}
+
+// Opens the tab of a ticket for the command and for the open_ticket tool. With no prompt, the
+// workflow's launch prompt.
+async function openTicket($: EngineInterface, rawId: string, rawTitle: string, typed: string) {
+  const id = rawId.trim().toUpperCase()
+  const title = rawTitle.replace(/\s+/g, ' ').trim()
+  if (!/^[A-Z][A-Z0-9]*-\d+$/.test(id) || !title) return OPEN_USAGE
   const flow = await readWorkflow($)
-  const typed = rest.join(' -- ').trim()
-  const prompt = typed || flow.launchPrompt.replaceAll('{id}', id).replaceAll('{title}', title)
+  const prompt = typed.trim() || flow.launchPrompt.replaceAll('{id}', id).replaceAll('{title}', title)
   return openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
 }
+
+const OPEN_TICKET_DESCRIPTION = `Open a Herdr tab for a ticket in this workspace, with a shell and a new Claude agent that works on it; the kanban board then shows the ticket as a row. Use it when the person asks you to open, start or launch tickets in their own tabs. Give the ticket's real id and title (look the title up in the issue tracker when you can), and a prompt for the new agent, for example "/ticket ABC-123" or what the person asked it to do. Leave the prompt out to use the project's default. Open one ticket per call. A ticket that has a tab already gets that tab focused.`
 
 // Keeps the last read of each closed ticket, the newest first.
 async function closeTickets($: EngineInterface, gone: Ticket[], at: number) {
@@ -797,6 +805,23 @@ export const register: Register = (on, options) => {
         },
       },
     })
+    // The agent can open ticket tabs too, inside Herdr.
+    if (await findPane($)) {
+      await $.tool.register({
+        name: 'open_ticket',
+        description: OPEN_TICKET_DESCRIPTION,
+        isDeferred: true,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: 'The ticket id, for example ABC-123' },
+            title: { type: 'string', description: 'The ticket title, as the tracker has it' },
+            prompt: { type: 'string', description: 'The first prompt for the agent in the new tab' },
+          },
+          required: ['id', 'title'],
+        },
+      })
+    }
     await $.command.register({
       name: 'kanban',
       description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket)',
@@ -857,6 +882,11 @@ export const register: Register = (on, options) => {
     const placement = arg === 'pane' || arg === 'band' ? arg : (await read($, view)).placement
     await place($, placement)
     return { text: placement === 'pane' ? 'Kanban board in a side pane.' : 'Kanban board above the prompt.' }
+  })
+
+  on('tool.call', { tool: /^mcp__kanban__open_ticket$/ }, async ($, e) => {
+    const input = e as unknown as { id?: string; title?: string; prompt?: string }
+    return { result: await openTicket($, String(input.id ?? ''), String(input.title ?? ''), String(input.prompt ?? '')) }
   })
 
   on('tool.call', { tool: /^mcp__kanban__board$/ }, async ($, e) => {

@@ -26,6 +26,8 @@ Answer `y` to add the marketplace, then choose a scope.
 
 Claude updates the board through its `board` tool. A prompt with no plan shows as one line.
 
+Inside Herdr, Claude also has an `open_ticket` tool, so you can ask it: "open ABC-123 and ABC-124, plan each and wait for me". Claude looks up each title in your tracker when it can, and opens one tab per ticket, as `/kanban open` does.
+
 ## Your workflow
 
 A project describes its ticket skill and its review skills in `.claude/kanban.json`. A file `kanban.json` in the Claude config folder (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) applies to each project with no file of its own. With neither, the board seeds no phases, and the review skills are `code-review`, `simplify` and `security-review`.

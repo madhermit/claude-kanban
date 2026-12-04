@@ -954,7 +954,8 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   const clock = mock.clock(on)
   mock.store(on)
   on('session.id', async () => ({ value: 's-1' }))
-  on('tool.register', async () => ({ value: undefined }) as never)
+  const tools: string[] = []
+  on('tool.register', async (_, e) => (tools.push(e.name), { value: undefined }) as never)
   on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
   on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
   on('ui.close', async () => ({ value: undefined }) as never)
@@ -1028,6 +1029,8 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
     return { value: JSON.stringify(board2) } as never
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  // Inside Herdr the agent gets the tool that opens ticket tabs.
+  expect(tools).toEqual(['board', 'open_ticket'])
   await clock.advance(5000)
   const texts = async (ui: { findAll(q: { type: 'Text' }): Promise<{ text?: string }[]> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
 
@@ -1288,6 +1291,13 @@ test('/kanban open makes a tab for a ticket in this workspace, with a shell and 
   expect(ran.at(-1)).toEqual(['herdr', 'tab', 'focus', 'w1:t2'])
   expect(await open('ABC-7 Other workspace')).toBe('ABC-7 has a tab already (w2:t3). Herdr shows it now.')
   expect(ran.some(a => a[2] === 'create')).toBe(false)
+  // The agent opens a tab through its open_ticket tool, the same way.
+  flow = { launchPrompt: '/ticket {id}' }
+  ran.length = 0
+  const viaTool = await $.tool.call({ tool: 'mcp__kanban__open_ticket', id: 'abc-21', title: ' Opened  by the agent ' } as never)
+  expect(String(viaTool.result)).toBe('Opened ABC-21: Opened by the agent in tab w1:t9, with: /ticket ABC-21')
+  expect(ran.at(-1)).toEqual(['herdr', 'agent', 'prompt', 'w1:p9', '/ticket ABC-21'])
+  expect(String((await $.tool.call({ tool: 'mcp__kanban__open_ticket', id: 'not an id', title: 'X' } as never)).result)).toMatch(/^Usage/)
   // No title, or a session in a ticket's own tab, opens nothing.
   expect(await open('ABC-17')).toMatch(/^Usage: \/kanban open/)
   tabs = tabs.map(t => (t.tab_id === 'w1:t1' ? { ...t, label: 'ABC-1: Own ticket' } : t))
