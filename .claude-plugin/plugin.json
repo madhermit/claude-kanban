@@ -1,6 +1,6 @@
 {
   "name": "kanban",
-  "version": "0.27.1",
+  "version": "0.28.1",
   "description": "Live kanban board of Claude's work, with a commander view of the ticket tabs of a Herdr workspace",
   "types": "./types/index.d.ts",
   "userConfig": {

@@ -117,14 +117,19 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
       branch: folder ? await branchOf($, folder) : '',
       activeAt: Math.max(board?.updatedAt ?? 0, board?.lastToolAt ?? 0),
       feed: board?.feed ?? [],
+      idleReads: 0,
     })
   }
   return { tickets, openTabs }
 }
 
+// An agent read idle once can be between two tool calls; idle on this many reads in a row, it stopped.
+export const SETTLED_READS = 2
+
 // What the board shows for a ticket: a card in the lane of its furthest open step, waiting when
 // its agent is blocked, or stopped before its work is done (it asked a question), or a step of it
-// waits on the person. `lead` is the step it works on; `failing`, a check that failed.
+// waits on the person. An agent with no board and no question that stops waits for its first
+// prompt: it is ready, not waiting. `lead` is the step it works on; `failing`, a check that failed.
 export function ticketView(t: Ticket) {
   const steps = t.cards.filter(c => !isGroupId(c.id))
   const open = steps.filter(c => c.column !== 'done')
@@ -132,7 +137,8 @@ export function ticketView(t: Ticket) {
     open.find(c => c.column === 'doing') ??
     open.reduce<Card | undefined>((far, c) => (far && laneIndex(far.lane) >= laneIndex(c.lane) ? far : c), undefined)
   const lane: Lane = lead?.lane ?? (steps.length > 0 ? 'done' : 'queued')
-  const isStopped = (t.status === 'idle' || t.status === 'done') && lane !== 'done'
+  const isSettled = t.idleReads >= SETTLED_READS
+  const isStopped = isSettled && lane !== 'done' && (steps.length > 0 || t.question !== '')
   const isWaiting = t.status === 'blocked' || isStopped || open.some(c => c.column === 'waiting')
   const card: Card = { id: `tab:${t.tab}`, title: t.label, column: isWaiting ? 'waiting' : lane, lane, kind: 'task', agents: [], movedAt: 0 }
   return { card, lead, failing: open.find(c => c.failing)?.failing }

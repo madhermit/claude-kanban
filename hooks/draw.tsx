@@ -475,7 +475,7 @@ export async function drawBoard(
               ? { text: '·', color: C.muted }
               : card.lane === 'done'
                 ? { text: '✓', color: C.green }
-                : { text: '◌', color: C.peach }
+                : { text: '○', color: C.muted }
     // What a ticket's row says of it, in the few cells after its id: what it waits on, works on,
     // or where its finished work is.
     const ticketState = (t: Ticket): Span => {
@@ -485,7 +485,7 @@ export async function drawBoard(
       if (t.status === 'none') return { text: 'no agent', color: C.muted }
       if (card.lane === 'done') return { text: t.branch ? `⎇ ${t.branch}` : 'finished', color: C.green }
       if (lead) return { text: `${clip(lead.title, 28)} ${ago(lead.movedAt)}`, color: C.subtext }
-      return { text: t.status, color: C.subtext }
+      return { text: t.status === 'idle' || t.status === 'done' ? 'ready' : t.status === 'unknown' ? 'starting' : t.status, color: C.subtext }
     }
     // The open steps of a ticket's board in tree order, at most KEEP_STEPS, its finished ones
     // counted in one row.
@@ -675,7 +675,13 @@ export async function drawBoard(
       )
     }
 
-    const waiting = [...list.filter(c => c.column === 'waiting'), ...tickets.map(t => viewOf(t).card).filter(c => c.column === 'waiting')]
+    // A waiting ticket names its question, which its row may cut.
+    const waiting = [
+      ...list.filter(c => c.column === 'waiting'),
+      ...tickets
+        .filter(t => viewOf(t).card.column === 'waiting')
+        .map(t => ({ ...viewOf(t).card, title: t.question ? `${ticketLabel(t.label).id}: ${t.question}` : t.label })),
+    ]
 
     return (
       <Box

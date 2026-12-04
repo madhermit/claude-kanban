@@ -3,9 +3,9 @@ import type { EngineInterface, Register, RenderInput, Timer } from 'claude-code'
 
 import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, View } from '../types'
 import { C, usePalette } from './palette'
-import { FLASH_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
+import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { answerTicket, findPane, focusTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, findPane, focusTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -170,7 +170,9 @@ async function tick($: EngineInterface) {
   const at = await $.clock.now()
   await update($, now, () => at)
   const list = await read($, cards)
-  if (!isLive(list, at) && !hasRunningActor(await read($, actors))) {
+  // A ticket at work keeps its spinner turning, until it shows no progress.
+  const isTicketWorking = (await read($, tickets)).some(t => t.status === 'working' && at - t.activeAt < STALE_MS)
+  if (!isLive(list, at) && !hasRunningActor(await read($, actors)) && !isTicketWorking) {
     ticker?.cancel()
     ticker = undefined
   }
@@ -186,7 +188,7 @@ async function tick($: EngineInterface) {
 }
 
 // Inside Herdr, the board also shows the ticket tabs of this workspace, read every few seconds.
-const TICKETS_MS = 5000
+const TICKETS_MS = 2000
 let poller: Timer | undefined
 let isPolling = false
 
@@ -198,7 +200,17 @@ async function pollTickets($: EngineInterface) {
     const latest = await readTickets($).catch(() => undefined)
     if (!latest) return
     const held = await read($, tickets)
-    const found = withoutAnswered(latest.tickets)
+    const at = await $.clock.now()
+    // An idle agent counts its idle reads in a row, so that one read between two tool calls does
+    // not show it as stopped. One that was blocked, or idle when the board first reads it, stopped
+    // already. The count goes on only for the same ticket in the same tab.
+    const isIdle = (t: Ticket) => t.status === 'idle' || t.status === 'done'
+    const found = withoutAnswered(latest.tickets).map(t => {
+      if (!isIdle(t)) return t
+      const before = held.find(h => h.tab === t.tab && ticketLabel(h.label).id === ticketLabel(t.label).id)
+      const reads = !seen || before?.status === 'blocked' ? SETTLED_READS : before && isIdle(before) ? before.idleReads + 1 : 1
+      return { ...t, idleReads: Math.min(reads, SETTLED_READS) }
+    })
     // A ticket in another tab is live, also in a tab that it opened again in.
     const isLive = (c: Ticket) => found.some(t => ticketLabel(t.label).id === ticketLabel(c.label).id)
     // A tab that Herdr no longer has closed. A tab that only left the list (its label changed,
@@ -209,8 +221,8 @@ async function pollTickets($: EngineInterface) {
     const shut = await read($, closed)
     // The closed rows keep counting their age with no live ticket left.
     if (found.length === 0 && held.length === 0 && shut.length === 0) return
-    const at = await $.clock.now()
     await update($, now, () => at)
+    if (found.some(t => t.status === 'working')) startTicker($)
     if (JSON.stringify(found) !== JSON.stringify(held)) await update($, tickets, () => found)
     // A ticket that Herdr left out of one list and lists again did not close. A new ticket in a
     // tab id that Herdr gave out again leaves the closed one alone.
@@ -222,10 +234,21 @@ async function pollTickets($: EngineInterface) {
   }
 }
 
+// The end of an answer that is too long for the feed, from the start of a sentence when one
+// starts near the cut.
+function answerEnd(plain: string) {
+  if (plain.length <= FEED_CHARS) return plain
+  const tail = plain.slice(1 - FEED_CHARS)
+  // A cut at the start of a sentence keeps it.
+  if (/[.!?]\s$/.test(plain.slice(-FEED_CHARS - 1, 1 - FEED_CHARS))) return `…${tail}`
+  const sentence = /[.!?]\s+(?=\S)/.exec(tail.slice(0, 160))
+  return `…${sentence ? tail.slice(sentence.index + sentence[0].length) : tail}`
+}
+
 // Keeps the last read of each closed ticket, the newest first.
 async function closeTickets($: EngineInterface, gone: Ticket[], at: number) {
   await keepClosed($, [...gone.map(t => ({ ...withDefaults(t), closedAt: at })), ...(await read($, closed))].slice(0, KEEP_CLOSED))
-  for (const t of gone) await $.ui.toast(`■ ${ticketLabel(t.label).id}: its tab closed`)
+  for (const t of gone) await $.ui.toast(`■ ${ticketLabel(t.label).id} closed`)
 }
 
 // Sets the closed list, and forgets the expanded rows of the closed tickets it drops.
@@ -253,8 +276,7 @@ async function announceTickets($: EngineInterface, found: Ticket[]) {
     const state = states.get(t.tab)
     if (state === before.get(t.tab)) continue
     const { id, title } = ticketLabel(t.label)
-    // A ticket with no board and no question is an agent before its first prompt.
-    if (state === 'waiting' && (t.cards.length > 0 || t.question)) {
+    if (state === 'waiting') {
       const ask = t.question ? `: ${clip(t.question, 80)}` : ''
       await $.ui.toast(`⏸ ${id} needs you${ask}`, { timeoutMs: 10_000 })
       if (notify) await $.ui.notify(`${id} needs you${ask}`, { title: clip(title, 60) }).catch(() => undefined)
@@ -671,7 +693,7 @@ async function boardState($: EngineInterface): Promise<BoardState> {
 }
 
 // A ticket held from an older version of the mod, before its reload, lacks the newer fields.
-const withDefaults = (t: Partial<Ticket>) => ({ question: '', options: [], pane: '', branch: '', activeAt: 0, feed: [], ...t }) as Ticket
+const withDefaults = (t: Partial<Ticket>) => ({ question: '', options: [], pane: '', branch: '', activeAt: 0, feed: [], idleReads: 0, ...t }) as Ticket
 
 function boardActions($: EngineInterface): BoardActions {
   return {
@@ -937,8 +959,7 @@ export const register: Register = (on, options) => {
       await update($, question, () => (e.reason === 'answer' ? lastAsk(e.answer) : ''))
       await update($, choicesAtom, () => [])
       // The end of a long answer: a report ends on its outcome.
-      const plain = e.reason === 'answer' ? plainText(e.answer, Number.POSITIVE_INFINITY) : ''
-      const said = plain.length > FEED_CHARS ? `…${plain.slice(1 - FEED_CHARS)}` : plain
+      const said = e.reason === 'answer' ? answerEnd(plainText(e.answer, Number.POSITIVE_INFINITY)) : ''
       if (said) {
         const at = await $.clock.now()
         await update($, feed, list => [...list, { at, text: said }].slice(-KEEP_FEED))

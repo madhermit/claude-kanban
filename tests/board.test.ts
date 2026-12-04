@@ -226,6 +226,16 @@ test('inside Herdr the board file carries the question the agent asked the perso
   await clock.advance(1000)
   const long = files.at(-1)?.feed.at(-1)?.text ?? ''
   expect([long.length, long.startsWith('…'), long.endsWith('PR #12 opened.')]).toEqual([400, true, true])
+  // A cut at the start of a sentence keeps that sentence.
+  const kept = ('Keep this sentence. ' + 'z'.repeat(400)).slice(0, 399)
+  await $.turn.complete({ answer: `Intro sentence here. ${kept}`, reason: 'answer', isAborted: false, turnId: 'a8', durationMs: 1 } as never)
+  await clock.advance(1000)
+  expect(files.at(-1)?.feed.at(-1)?.text).toBe(`…${kept}`)
+  // A cut near the start of a sentence starts there.
+  await $.turn.complete({ answer: `${'The date column was off by one day. '.repeat(15)}All 12 tests pass.`, reason: 'answer', isAborted: false, turnId: 'a7', durationMs: 1 } as never)
+  await clock.advance(1000)
+  const cut = files.at(-1)?.feed.at(-1)?.text ?? ''
+  expect([cut.startsWith('…The date column'), cut.endsWith('All 12 tests pass.')]).toEqual([true, true])
 })
 
 test('the open question dialog is cut from the bottom of a real Claude Code screen', () => {
@@ -1055,13 +1065,22 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   await clock.advance(5000)
   await clock.advance(5000)
   expect(notified).toEqual(['ABC-2 needs you: Which lane?'])
+  // A blocked agent that goes idle (the person pressed Esc) still needs the person: no second alert.
+  agents = agents.map(a => (a.pane_id === 'w1:p2' ? { ...a, agent_status: 'idle' } : a))
+  await clock.advance(2000)
+  agents = agents.map(a => (a.pane_id === 'w1:p2' ? { ...a, agent_status: 'blocked' } : a))
+  await clock.advance(2000)
+  expect(notified).toEqual(['ABC-2 needs you: Which lane?'])
   ui = await $.ui.mount(pane('terminal', 160))
   all = await texts(ui)
   expect(all).toContain('↳ Which lane?')
   expect(all).toContain('  needs you')
   expect(all.indexOf('ABC-2')).toBeLessThan(all.indexOf('ABC-6'))
   expect(all.some(t => /^\d+ tickets$/.test(t))).toBe(true)
-  expect(all).toContain('2 ⏸ needs you')
+  expect(all).toContain('1 ⏸ needs you')
+  // The banner names the question; an agent that stopped with no board waits for its first prompt.
+  expect(all).toContain('ABC-2: Which lane?')
+  expect(all).toContain('  ready')
   screen = `● Earlier output\n${dialog('Which\n lane?', ['Left', 'Right'])}`
   // A second press while the first is on its way sends nothing.
   await Promise.all([ui.press({ key: 'answer-tab:w1:t2-1' }), ui.press({ key: 'answer-tab:w1:t2-1' }).catch(() => undefined)])
@@ -1113,7 +1132,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   await clock.advance(5000)
   tabs = tabs.map(t => (t.tab_id === 'w1:t21' ? { ...t, tab_id: 'w1:t2' } : t))
   await clock.advance(5000)
-  expect(toasts).not.toContain('■ ABC-2: its tab closed')
+  expect(toasts).not.toContain('■ ABC-2 closed')
 
   // A Herdr that does not answer keeps the last list.
   isUp = false
@@ -1138,7 +1157,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   const buttons = async () => (await ui.findAll({ type: 'Button' })).map(b => String(b.key))
   expect((await buttons()).filter(k => k.includes('w1:t2'))).toEqual([expect.stringMatching(/^expand-closed:w1:t2:\d+$/)])
   await ui.unmount()
-  expect(toasts).toContain('■ ABC-2: its tab closed')
+  expect(toasts).toContain('■ ABC-2 closed')
 
   // A ticket that Herdr lists again, also in a new tab, is live again. A new ticket in its old tab
   // id leaves the closed one as it was.
@@ -1162,6 +1181,24 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   expect(all.some(t => /^ {2}closed \d+s · was on Write the fix$/.test(t))).toBe(true)
   await ui.unmount()
 
+  // An agent that Herdr reads idle once, between two tool calls, does not stop its ticket; idle
+  // on the next read too, it does.
+  const setStatus = (pane: string, status: string) => (agents = agents.map(a => (a.pane_id === pane ? { ...a, agent_status: status } : a)))
+  const eng8 = async () => {
+    ui = await $.ui.mount(pane('terminal', 160))
+    const row = (await texts(ui)).find(t => /ABC-8/.test(t) && t.includes('▸')) ?? ''
+    await ui.unmount()
+    return row
+  }
+  setStatus('w1:p10', 'idle')
+  await clock.advance(2000)
+  expect(await eng8()).not.toMatch(/needs you/)
+  await clock.advance(2000)
+  expect(await eng8()).toMatch(/needs you/)
+  setStatus('w1:p10', 'working')
+  await clock.advance(2000)
+  expect(await eng8()).not.toMatch(/needs you/)
+
   // The session of a ticket shows no other ticket, and the tickets it stops showing did not close.
   tabs = tabs.map(t => (t.tab_id === 'w1:t1' ? { ...t, label: 'ABC-1: Own ticket' } : t))
   await clock.advance(5000)
@@ -1175,5 +1212,5 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   await ui.press({ key: 'clear-closed' })
   expect((await texts(ui)).some(t => /ABC-2|closed/.test(t))).toBe(false)
   await ui.unmount()
-  expect(notified).toHaveLength(1)
+  expect(notified).toEqual(['ABC-2 needs you: Which lane?', 'ABC-8 needs you'])
 })

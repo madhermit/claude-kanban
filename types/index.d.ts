@@ -74,6 +74,8 @@ export type Ticket = {
   activeAt: number
   /** The last answers of its agent, the oldest first. */
   feed: FeedItem[]
+  /** How many reads in a row found its agent idle or done (a blocked agent counts as settled); 0 while it works. */
+  idleReads: number
 }
 
 /** An answer of the agent at the end of a turn, as one plain line. */
