@@ -266,7 +266,7 @@ async function openTicket($: EngineInterface, rawId: string, rawTitle: string, t
   return openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
 }
 
-const OPEN_TICKET_DESCRIPTION = `Open a Herdr tab for a ticket in this workspace, with a shell and a new Claude agent that works on it; the kanban board then shows the ticket as a row. Use it when the person asks you to open, start or launch tickets in their own tabs. Give the ticket's real id and title (look the title up in the issue tracker when you can), and a prompt for the new agent, for example "/ticket ABC-123" or what the person asked it to do. Leave the prompt out to use the project's default. Open one ticket per call. A ticket that has a tab already gets that tab focused.`
+const OPEN_TICKET_DESCRIPTION = `Open a Herdr tab for a ticket in this workspace, with a shell and a new Claude agent that works on it; the kanban board then shows the ticket as a row. Use it when the person asks you to open, start or launch tickets in their own tabs. Give the ticket's real id and title (look the title up in the issue tracker when you can). Leave the prompt out: the project's default starts the ticket the way this project works. Give a prompt only when the person asked the new agent to do something specific, and then use their words. Open one ticket per call. A ticket that has a tab already gets that tab focused.`
 
 // Keeps the last read of each closed ticket, the newest first.
 async function closeTickets($: EngineInterface, gone: Ticket[], at: number) {
@@ -816,7 +816,7 @@ export const register: Register = (on, options) => {
           properties: {
             id: { type: 'string', description: 'The ticket id, for example ABC-123' },
             title: { type: 'string', description: 'The ticket title, as the tracker has it' },
-            prompt: { type: 'string', description: 'The first prompt for the agent in the new tab' },
+            prompt: { type: 'string', description: 'Only when the person asked for something specific: the first prompt for the agent in the new tab. Leave it out for the project default.' },
           },
           required: ['id', 'title'],
         },
