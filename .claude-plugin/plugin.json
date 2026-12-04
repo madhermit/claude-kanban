@@ -1,0 +1,21 @@
+{
+  "name": "kanban",
+  "version": "0.27.1",
+  "description": "Live kanban board of Claude's work, with a commander view of the ticket tabs of a Herdr workspace",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "palette": {
+      "type": "string",
+      "title": "Kanban palette",
+      "description": "catppuccin is the soft dark palette with gradients and tints; theme follows your Claude Code theme (experimental)",
+      "default": "catppuccin",
+      "options": [
+        "catppuccin",
+        "theme"
+      ]
+    }
+  },
+  "author": {
+    "name": "madhermit"
+  }
+}

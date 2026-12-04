@@ -1,0 +1,199 @@
+import type { EngineInterface } from 'claude-code'
+
+import type { Actor, Card, FeedItem, Lane, Ticket } from '../types'
+import { laneIndex } from './palette'
+import { boardToken, isGroupId } from './shared'
+
+// Inside a Herdr pane, each save also shows the board in the Herdr sidebar (the `board` token
+// of this pane) and writes it to a file per pane, which another session can read.
+// Outside Herdr, nothing happens.
+
+type Where = { pane: string; workspace?: string; tab?: string; folder: string }
+let lastToken: string | undefined
+
+export async function findPane($: EngineInterface): Promise<Where | undefined> {
+  if ((await $.env.get('HERDR_ENV')) !== '1') return undefined
+  const pane = await $.env.get('HERDR_PANE_ID')
+  const home = await $.env.get('HOME')
+  if (!pane || !home) return undefined
+  return {
+    pane,
+    workspace: await $.env.get('HERDR_WORKSPACE_ID'),
+    tab: await $.env.get('HERDR_TAB_ID'),
+    folder: `${home}/.local/state/kanban-boards`,
+  }
+}
+
+// What the board file carries beside the cards, for the board of the session that launched it:
+// what the agent last asked the person, the choices of its open question, its last tool call, and
+// its last answers.
+export type Extra = { question: string; options: string[]; lastToolAt: number; feed: FeedItem[] }
+
+export async function publishToHerdr($: EngineInterface, session: string, cards: Card[], actors: Actor[], extra: Extra) {
+  const here = await findPane($)
+  if (!here) return
+  const token = boardToken(cards)
+  const { folder, ...pane } = here
+  await $.fs.write(`${folder}/${pane.pane}.json`, JSON.stringify({ ...pane, session, token, updatedAt: await $.clock.now(), cards, actors, ...extra }))
+  if (token === lastToken) return
+  const change = token ? ['--token', `board=${token}`] : ['--clear-token', 'board']
+  const ran = await $.process.run(['herdr', 'pane', 'report-metadata', here.pane, '--source', 'kanban', ...change], { timeoutMs: 5000 })
+  if (ran.exitCode === 0) lastToken = token
+}
+
+// A tab opened for a ticket: "ABC-123: Title", with "#<PR> " in front after the PR opens.
+const TICKET_TAB = /^(?:#(\d+) )?([A-Z][A-Z0-9]*-\d+): (.*)$/
+
+// The parts of a ticket tab label: `#45 ENG-3: Add the API` → PR 45, ENG-3, Add the API.
+export function ticketLabel(label: string) {
+  const m = TICKET_TAB.exec(label)
+  return { pr: m?.[1] ?? '', id: m?.[2] ?? '', title: m?.[3] ?? label }
+}
+
+type HerdrTab = { tab_id: string; workspace_id: string; label: string }
+type HerdrAgent = { tab_id: string; pane_id: string; name?: string; agent_status?: string }
+type HerdrPane = { tab_id: string; pane_id: string; agent?: string | null; cwd?: string; foreground_cwd?: string }
+
+async function herdrList<T>($: EngineInterface, noun: 'tab' | 'agent' | 'pane'): Promise<T[] | undefined> {
+  const ran = await $.process.run(['herdr', noun, 'list'], { timeoutMs: 5000 })
+  if (ran.exitCode !== 0) return undefined
+  return (JSON.parse(ran.stdout) as { result: Record<string, T[]> }).result[`${noun}s`]
+}
+
+// The branch of each folder, read once: the branch of a worktree does not change.
+const branches = new Map<string, string>()
+async function branchOf($: EngineInterface, folder: string) {
+  const known = branches.get(folder)
+  if (known !== undefined) return known
+  const ran = await $.process.run(['git', '-C', folder, 'branch', '--show-current'], { timeoutMs: 5000 })
+  const branch = ran.exitCode === 0 ? ran.stdout.trim() : ''
+  branches.set(folder, branch)
+  return branch
+}
+
+type BoardFile = { tab?: string; token?: string; cards?: Card[]; question?: string; options?: string[]; updatedAt?: number; lastToolAt?: number; feed?: FeedItem[] }
+
+// The ticket tabs of this pane's workspace, each with its agent's status and board, and the ids
+// of all open tabs. Herdr is the source: a closed tab drops out, and a ticket whose agent has no
+// board yet still shows. A ticket's own session lists none, so that its board shows no other ticket.
+// Undefined outside Herdr, or when Herdr did not answer, so that the last list stays.
+export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket[]; openTabs: string[] } | undefined> {
+  const here = await findPane($)
+  if (!here?.workspace) return undefined
+  const tabs = await herdrList<HerdrTab>($, 'tab')
+  const agents = await herdrList<HerdrAgent>($, 'agent')
+  if (!tabs || !agents) return undefined
+  const openTabs = tabs.map(t => t.tab_id)
+  if (TICKET_TAB.test(tabs.find(t => t.tab_id === here.tab)?.label ?? '')) return { tickets: [], openTabs }
+  const mine = tabs.filter(t => t.workspace_id === here.workspace && t.tab_id !== here.tab && TICKET_TAB.test(t.label))
+  const panes = mine.length > 0 ? ((await herdrList<HerdrPane>($, 'pane').catch(() => undefined)) ?? []) : []
+  const tickets: Ticket[] = []
+  for (const tab of mine) {
+    const id = ticketLabel(tab.label).id
+    const inTab = agents.filter(a => a.tab_id === tab.tab_id)
+    // The agent with the ticket's name before a second agent in a split pane.
+    const agent = inTab.find(a => a.name === id.toLowerCase()) ?? inTab[0]
+    // A missing or half-written file is no board. A file of another tab is the board of an
+    // older ticket whose pane id Herdr gave out again.
+    const file = agent
+      ? ((await $.fs
+          .read(`${here.folder}/${agent.pane_id}.json`)
+          .then(text => JSON.parse(String(text)))
+          .catch(() => undefined)) as BoardFile | undefined)
+      : undefined
+    const board = file?.tab === tab.tab_id ? file : undefined
+    // The worktree shell that ship-ticket opens beside the agent.
+    const shell = panes.find(p => p.tab_id === tab.tab_id && !p.agent)
+    const folder = shell?.foreground_cwd ?? shell?.cwd
+    tickets.push({
+      tab: tab.tab_id,
+      label: tab.label,
+      status: agent?.agent_status ?? 'none',
+      token: board?.token ?? '',
+      cards: board?.cards ?? [],
+      question: board?.question ?? '',
+      options: board?.options ?? [],
+      pane: agent?.pane_id ?? '',
+      branch: folder ? await branchOf($, folder) : '',
+      activeAt: Math.max(board?.updatedAt ?? 0, board?.lastToolAt ?? 0),
+      feed: board?.feed ?? [],
+    })
+  }
+  return { tickets, openTabs }
+}
+
+// What the board shows for a ticket: a card in the lane of its furthest open step, waiting when
+// its agent is blocked, or stopped before its work is done (it asked a question), or a step of it
+// waits on the person. `lead` is the step it works on; `failing`, a check that failed.
+export function ticketView(t: Ticket) {
+  const steps = t.cards.filter(c => !isGroupId(c.id))
+  const open = steps.filter(c => c.column !== 'done')
+  const lead =
+    open.find(c => c.column === 'doing') ??
+    open.reduce<Card | undefined>((far, c) => (far && laneIndex(far.lane) >= laneIndex(c.lane) ? far : c), undefined)
+  const lane: Lane = lead?.lane ?? (steps.length > 0 ? 'done' : 'queued')
+  const isStopped = (t.status === 'idle' || t.status === 'done') && lane !== 'done'
+  const isWaiting = t.status === 'blocked' || isStopped || open.some(c => c.column === 'waiting')
+  const card: Card = { id: `tab:${t.tab}`, title: t.label, column: isWaiting ? 'waiting' : lane, lane, kind: 'task', agents: [], movedAt: 0 }
+  return { card, lead, failing: open.find(c => c.failing)?.failing }
+}
+
+export async function focusTab($: EngineInterface, tab: string) {
+  await $.process.run(['herdr', 'tab', 'focus', tab], { timeoutMs: 5000 })
+}
+
+// The dialog open at the bottom of an agent's screen: from the second rule line above its footer
+// to the footer. Only Claude Code's question dialog ends with "Enter to select"; a permission
+// prompt, where `1` is Yes, does not. Empty when no question dialog is open.
+const RULE = /^\s*─{10,}/
+export function openQuestion(screen: string) {
+  const lines = screen.split('\n')
+  let end = lines.length - 1
+  while (end >= 0 && (lines[end] ?? '').trim() === '') end--
+  if (!/Enter to select/i.test(lines[end] ?? '')) return ''
+  let start = end
+  let rules = 0
+  while (start > 0 && rules < 2) if (RULE.test(lines[--start] ?? '')) rules++
+  if (rules < 2) return ''
+  return lines.slice(start, end + 1).join('\n')
+}
+
+// Answers the open question of a ticket's agent with the key of a choice: `1` picks the first.
+// Herdr also says `blocked` for a permission prompt, where `1` is Yes. So the key goes only while
+// the ticket still publishes this question, and the dialog open on its screen shows this question
+// with this choice under its number.
+export async function answerTicket($: EngineInterface, t: Ticket, choice: number) {
+  const here = await findPane($)
+  const file = here
+    ? ((await $.fs
+        .read(`${here.folder}/${t.pane}.json`)
+        .then(text => JSON.parse(String(text)))
+        .catch(() => undefined)) as BoardFile | undefined)
+    : undefined
+  if (file?.tab !== t.tab || file.question !== t.question || (file.options ?? []).join('\n') !== t.options.join('\n')) return false
+  const got = await $.process.run(['herdr', 'agent', 'get', t.pane], { timeoutMs: 5000 })
+  if (got.exitCode !== 0) return false
+  const status = (JSON.parse(got.stdout) as { result?: { agent?: { agent_status?: string } } }).result?.agent?.agent_status
+  if (status !== 'blocked') return false
+  const read = await $.process.run(['herdr', 'pane', 'read', t.pane, '--source', 'visible'], { timeoutMs: 5000 })
+  const flat = (text: string) => text.replace(/\s+/g, ' ').trim()
+  const dialog = flat(openQuestion(read.stdout))
+  const asked = flat(t.question).replace(/…$/, '').slice(0, 40)
+  const label = flat(t.options[choice] ?? '').slice(0, 30)
+  if (read.exitCode !== 0 || !asked || !label || !dialog.includes(asked) || !dialog.includes(`${choice + 1}. ${label}`)) return false
+  const sent = await $.process.run(['herdr', 'agent', 'send-keys', t.pane, String(choice + 1)], { timeoutMs: 5000 })
+  return sent.exitCode === 0
+}
+
+// A text as one plain line, with no markdown marks, cut to max characters.
+export function plainText(text: string, max: number): string {
+  const plain = text
+    .replace(/^\s*(?:[-*>]|#+|\d+\.)\s*/gm, '')
+    .replace(/[*`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return plain.length > max ? `${plain.slice(0, max - 1)}…` : plain
+}
+
+// The question in an agent's last answer: its last paragraph, as one plain line.
+export const lastAsk = (answer: string) => plainText(answer.trim().split(/\n\s*\n/).pop() ?? '', 200)

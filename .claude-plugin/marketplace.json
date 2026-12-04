@@ -1,0 +1,13 @@
+{
+  "name": "claude-kanban",
+  "owner": {
+    "name": "madhermit"
+  },
+  "plugins": [
+    {
+      "name": "kanban",
+      "source": "./"
+    }
+  ],
+  "description": "A live kanban board of Claude Code work"
+}

@@ -1,0 +1,61 @@
+# kanban
+
+A live kanban board of Claude's work in Claude Code. Cards move Queued → Doing → Review → Done as Claude plans and works. Subagents and outside reviewers show under the card they work on.
+
+Inside the Herdr terminal multiplexer, the board also shows the ticket tabs of its workspace: one row per ticket, with its progress, branch, PR, failing checks, its agent's last answers, and buttons that answer its open question.
+
+## Install
+
+```
+/plugin install kanban --marketplace madhermit/claude-kanban
+```
+
+Answer `y` to add the marketplace, then choose a scope.
+
+## Use
+
+- `/kanban band`: draw the board above the prompt (the default).
+- `/kanban pane`: draw the board in a side pane.
+- `/kanban notify on|off`: send a notification when a card or a ticket needs you.
+- `/kanban clear`: empty the board and the closed tickets.
+
+Claude updates the board through its `board` tool. A prompt with no plan shows as one line.
+
+## Your workflow
+
+A project describes its ticket skill and its review skills in `.claude/kanban.json`. A file `kanban.json` in the Claude config folder (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) applies to each project with no file of its own. With neither, the board seeds no phases, and the review skills are `code-review`, `simplify` and `security-review`.
+
+```json
+{
+  "ticketSkill": "ticket",
+  "ticketPhases": [
+    { "id": "plan", "title": "Plan + your approval", "hint": "Move {card} to waiting while the plan waits for approval." },
+    { "id": "build", "title": "Implement + tests" },
+    { "id": "review", "title": "Review" },
+    { "id": "review-code-review", "title": "/code-review", "parent": "review" },
+    { "id": "report", "title": "Report to you", "hint": "Move {card} to waiting at the end." }
+  ],
+  "reviewSkills": ["code-review", "simplify", "security-review"]
+}
+```
+
+- `ticketSkill`: the skill whose start seeds the phases, for example `/ticket ABC-123`.
+- `ticketPhases`: the cards to seed. The first one starts in Doing. `parent` nests a phase under another. `hint` tells Claude what to do with the card; `{card}` stands for its id.
+- `reviewSkills`: the skills that review a change. A phase `review-<skill>` is the card of that skill.
+
+## Ticket tabs in Herdr
+
+The board lists each tab in its Herdr workspace whose label is `ABC-123: Title` (or `#45 ABC-123: Title` after the PR opens). It needs the `herdr` CLI. Outside Herdr, the board works without it.
+
+- **Rows:** a ticket that needs you comes first, then one with no progress for 20 minutes, then the ones at work.
+- **↗:** moves Herdr to the ticket's tab.
+- **Expand a row:** shows the last answers of its agent, its branch and its open steps.
+- **Answer buttons:** for a question with one choice to pick, a button types the digit of the choice into the ticket's pane. The key goes only when the question dialog is on the agent's screen and shows that question and that choice.
+- **Closed tickets:** when a ticket's tab closes, its last state and last answer stay in a closed section until you clear them.
+
+## Develop
+
+```
+claude plugin test .
+claude plugin validate .
+```
