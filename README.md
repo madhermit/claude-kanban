@@ -63,3 +63,7 @@ The board lists each tab in its Herdr workspace whose label is `ABC-123: Title` 
 claude plugin test .
 claude plugin validate .
 ```
+
+## License
+
+MIT
