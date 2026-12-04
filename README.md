@@ -4,6 +4,10 @@ A live kanban board of Claude's work in Claude Code. Cards move Queued → Doing
 
 Inside the Herdr terminal multiplexer, the board also shows the ticket tabs of its workspace: one row per ticket, with its progress, branch, PR, failing checks, its agent's last answers, and buttons that answer its open question.
 
+![The commander board: three ticket tabs work, one asks a question, one fails a check and fixes it, one closes](demo.gif)
+
+The recording shows a commander session and three ticket tabs, each with its own Claude agent. ABC-101 stops to ask a question, and one press on the board answers it. ABC-102 fails a test run (`✗ tests`) and then fixes it. ABC-103 finishes, and its tab closes.
+
 ## Install
 
 ```
