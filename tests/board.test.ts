@@ -1304,3 +1304,73 @@ test('/kanban open makes a tab for a ticket in this workspace, with a shell and 
   expect(await open('ABC-18 Nested')).toBe('This tab belongs to a ticket. Open tickets from the session that launches them.')
   expect(ran.some(a => a[2] === 'create')).toBe(false)
 })
+
+test('a commander tab is the only tab of its workspace that shows the ticket tabs', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('session.start', async (_, e) => ({ cwd: e.cwd }) as never)
+  on('tool.register', async () => ({ value: undefined }) as never)
+  on('session.id', async () => ({ value: 's-1' }))
+  const toasts: string[] = []
+  on('ui.toast', async (_, e) => (toasts.push(e.text), { value: undefined }) as never)
+  on('ui.notify', async () => ({ value: { isSent: true, channel: 'terminal' } }) as never)
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h' })
+  on('session.cwd', async () => ({ value: '/repo' }) as never)
+  on('fs.read', async () => {
+    throw new Error('missing')
+  })
+  let tabs = [
+    { tab_id: 'w1:t1', workspace_id: 'w1', label: 'One-off' },
+    { tab_id: 'w1:t2', workspace_id: 'w1', label: 'main' },
+    { tab_id: 'w1:t3', workspace_id: 'w1', label: 'ABC-3: Add the API' },
+    { tab_id: 'w2:t4', workspace_id: 'w2', label: '⌘ Other repo' },
+  ]
+  // ABC-3 waits for the person.
+  const agents = [{ tab_id: 'w1:t3', pane_id: 'w1:p3', name: 'abc-3', agent_status: 'blocked' }]
+  const ran: string[][] = []
+  on('process.run', async (_, e) => {
+    const [, noun, verb, id, label] = [...e.argv]
+    if (verb === 'rename') (ran.push([...e.argv]), Object.assign(tabs.find(t => t.tab_id === id) ?? {}, { label }))
+    const result = verb !== 'list' ? {} : noun === 'tab' ? { tabs } : noun === 'agent' ? { agents } : { panes: [] }
+    return { value: { exitCode: 0, stdout: JSON.stringify({ result }), stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  const shows = async () => {
+    await clock.advance(5000)
+    const ui = await $.ui.mount(pane('terminal', 160))
+    const isShown = (await ui.findAll({ type: 'Text' })).some(t => (t.text ?? '').includes('ABC-3'))
+    await ui.unmount()
+    return isShown
+  }
+  const command = async (args: string) => String((await $.command.run({ command: 'kanban', args: `commander${args}` } as never)).text)
+
+  // With no commander in the workspace, each tab that is not a ticket shows the tickets; a commander of another workspace does not count.
+  expect(await shows()).toBe(true)
+  // A commander in the workspace takes the tickets from the other tabs, also one typed with no space.
+  tabs[1]!.label = '⌘main'
+  expect(await shows()).toBe(false)
+  // When the rows come back, a ticket that waited already raises no second alert.
+  tabs[1]!.label = 'main'
+  expect(await shows()).toBe(true)
+  expect(toasts).toEqual([])
+  // This tab becomes a commander, under its own label or a name; both commanders show the tickets.
+  expect(await command(' off')).toBe('This tab is not a commander.')
+  tabs[1]!.label = '⌘ main'
+  expect(await command('')).toBe('This tab (⌘ One-off) is the commander: only it shows the ticket tabs of this workspace.')
+  expect(ran.at(-1)).toEqual(['herdr', 'tab', 'rename', 'w1:t1', '⌘ One-off'])
+  expect(await shows()).toBe(true)
+  await command(' ⌘ First app')
+  expect(ran.at(-1)).toEqual(['herdr', 'tab', 'rename', 'w1:t1', '⌘ First app'])
+  // A closed ticket's row also leaves a tab that the commander hides.
+  tabs = tabs.filter(t => t.tab_id !== 'w1:t3')
+  expect(await shows()).toBe(true)
+  expect(await command(' off')).toBe('This tab (First app) is no longer a commander.')
+  expect(await shows()).toBe(false)
+  // A ticket's own tab cannot be the commander.
+  tabs[0]!.label = 'ABC-1: Own ticket'
+  ran.length = 0
+  expect(await command('')).toBe('This tab belongs to a ticket. Make the tab that launches tickets the commander.')
+  expect(ran).toEqual([])
+})

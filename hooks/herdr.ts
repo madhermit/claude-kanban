@@ -50,6 +50,12 @@ export function ticketLabel(label: string) {
   return { pr: m?.[1] ?? '', id: m?.[2] ?? '', title: m?.[3] ?? label }
 }
 
+// A commander tab: "⌘ Name". When a workspace has one, only it shows the ticket rows, so that a
+// session in another tab of the workspace shows only its own board.
+// A label typed by hand may leave out the space.
+const COMMANDER = /^⌘\s*/
+const isCommander = (label: string) => COMMANDER.test(label)
+
 type HerdrTab = { tab_id: string; workspace_id: string; label: string }
 type HerdrAgent = { tab_id: string; pane_id: string; name?: string; agent_status?: string }
 type HerdrPane = { tab_id: string; pane_id: string; agent?: string | null; cwd?: string; foreground_cwd?: string }
@@ -76,16 +82,21 @@ type BoardFile = { tab?: string; token?: string; cards?: Card[]; question?: stri
 // The ticket tabs of this pane's workspace, each with its agent's status and board, and the ids
 // of all open tabs. Herdr is the source: a closed tab drops out, and a ticket whose agent has no
 // board yet still shows. A ticket's own session lists none, so that its board shows no other ticket.
+// A workspace with a commander tab shows its tickets only there: the other tabs get isHidden.
 // Undefined outside Herdr, or when Herdr did not answer, so that the last list stays.
-export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket[]; openTabs: string[] } | undefined> {
+export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket[]; openTabs: string[]; isHidden: boolean } | undefined> {
   const here = await findPane($)
   if (!here?.workspace) return undefined
   const tabs = await herdrList<HerdrTab>($, 'tab')
-  const agents = await herdrList<HerdrAgent>($, 'agent')
-  if (!tabs || !agents) return undefined
+  if (!tabs) return undefined
   const openTabs = tabs.map(t => t.tab_id)
-  if (TICKET_TAB.test(tabs.find(t => t.tab_id === here.tab)?.label ?? '')) return { tickets: [], openTabs }
-  const mine = tabs.filter(t => t.workspace_id === here.workspace && t.tab_id !== here.tab && TICKET_TAB.test(t.label))
+  const own = tabs.find(t => t.tab_id === here.tab)?.label ?? ''
+  const workspace = tabs.filter(t => t.workspace_id === here.workspace)
+  if (TICKET_TAB.test(own)) return { tickets: [], openTabs, isHidden: false }
+  if (!isCommander(own) && workspace.some(t => isCommander(t.label))) return { tickets: [], openTabs, isHidden: true }
+  const agents = await herdrList<HerdrAgent>($, 'agent')
+  if (!agents) return undefined
+  const mine = workspace.filter(t => t.tab_id !== here.tab && TICKET_TAB.test(t.label))
   const panes = mine.length > 0 ? ((await herdrList<HerdrPane>($, 'pane').catch(() => undefined)) ?? []) : []
   const tickets: Ticket[] = []
   for (const tab of mine) {
@@ -120,7 +131,7 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
       idleReads: 0,
     })
   }
-  return { tickets, openTabs }
+  return { tickets, openTabs, isHidden: false }
 }
 
 // An agent read idle once can be between two tool calls; idle on this many reads in a row, it stopped.
@@ -169,6 +180,28 @@ async function herdr($: EngineInterface, argv: string[], timeoutMs = 5000): Prom
     })
   }
   return reply
+}
+
+// Makes this session's tab the commander of its workspace, or a plain tab again: adds or removes
+// the mark in front of its label. With a name, the label becomes that name.
+export async function markCommander($: EngineInterface, isOn: boolean, name: string) {
+  const here = await findPane($)
+  if (!here?.tab) return 'Run /kanban commander in a Claude Code session inside Herdr.'
+  try {
+    const tabs = (await herdr($, ['tab', 'list'])).result?.tabs ?? []
+    const label = tabs.find(t => t.tab_id === here.tab)?.label
+    if (label === undefined) return 'Herdr does not list this tab.'
+    if (TICKET_TAB.test(label)) return 'This tab belongs to a ticket. Make the tab that launches tickets the commander.'
+    if (!isOn && !isCommander(label)) return 'This tab is not a commander.'
+    const plain = (name || label).replace(COMMANDER, '').trim() || 'commander'
+    const next = isOn ? `⌘ ${plain}` : plain
+    if (next !== label) await herdr($, ['tab', 'rename', here.tab, next])
+    return isOn
+      ? `This tab (${next}) is the commander: only it shows the ticket tabs of this workspace.`
+      : `This tab (${next}) is no longer a commander.`
+  } catch (error) {
+    return `Herdr refused: ${(error as Error).message}`
+  }
 }
 
 // Opens a tab for a ticket in this pane's workspace, "ABC-123: Title": a shell on the left and

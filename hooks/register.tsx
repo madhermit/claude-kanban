@@ -5,7 +5,7 @@ import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, Vie
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { SETTLED_READS, answerTicket, findPane, focusTab, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -199,6 +199,13 @@ async function pollTickets($: EngineInterface) {
   try {
     const latest = await readTickets($).catch(() => undefined)
     if (!latest) return
+    // A tab that a commander hides shows no ticket and no closed ticket. It keeps the states it
+    // announced, so that a ticket that waited already raises no alert again when the rows come back.
+    if (latest.isHidden) {
+      if ((await read($, tickets)).length > 0) await update($, tickets, () => [])
+      if ((await read($, closed)).length > 0) await clearClosed($)
+      return
+    }
     const held = await read($, tickets)
     const at = await $.clock.now()
     // An idle agent counts its idle reads in a row, so that one read between two tool calls does
@@ -824,7 +831,7 @@ export const register: Register = (on, options) => {
     }
     await $.command.register({
       name: 'kanban',
-      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket)',
+      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket), /kanban commander [name|off] (only this tab shows the ticket tabs)',
     })
     await syncSession($)
     // A reload drops the timer of a save not yet made.
@@ -874,6 +881,12 @@ export const register: Register = (on, options) => {
     const arg = e.args.trim()
     const [word, value] = arg.split(/\s+/)
     if (word === 'open') return { text: await openCommand($, arg.slice(4).trim()) }
+    if (word === 'commander') {
+      const isOff = value === 'off'
+      const text = await markCommander($, !isOff, isOff ? '' : arg.slice('commander'.length).trim())
+      await pollTickets($)
+      return { text }
+    }
     if (word === 'notify') {
       const isOn = value === 'on' ? true : value === 'off' ? false : !(await read($, view)).notify
       if (isOn !== (await read($, view)).notify) await toggleNotify($)

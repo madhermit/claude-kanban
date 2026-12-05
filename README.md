@@ -22,6 +22,7 @@ Answer `y` to add the marketplace, then choose a scope.
 - `/kanban pane`: draw the board in a side pane.
 - `/kanban notify on|off`: send a notification when a card or a ticket needs you.
 - `/kanban clear`: empty the board and the closed tickets.
+- `/kanban commander [name|off]`: make this Herdr tab the commander of its workspace. The tab label gets `⌘ ` in front (or becomes `⌘ name`). When a workspace has a commander, only the commander shows the ticket tabs, and a session in another tab of the workspace shows only its own board. `off` removes the mark. You can also rename the tab yourself.
 - `/kanban open ABC-123 Title of the ticket [-- prompt]`: open a Herdr tab for a ticket in this workspace, in the folder of this session. The tab has a shell on the left and Claude on the right. The prompt goes to Claude as typed input, never through a shell. A ticket that has a tab already gets that tab focused.
 
 Claude updates the board through its `board` tool. A prompt with no plan shows as one line.
@@ -53,7 +54,7 @@ A project describes its ticket skill and its review skills in `.claude/kanban.js
 
 ## Ticket tabs in Herdr
 
-The board lists each tab in its Herdr workspace whose label is `ABC-123: Title` (or `#45 ABC-123: Title` after the PR opens). It needs the `herdr` CLI. Outside Herdr, the board works without it.
+The board lists each tab in its Herdr workspace whose label is `ABC-123: Title` (or `#45 ABC-123: Title` after the PR opens). It needs the `herdr` CLI. Outside Herdr, the board works without it. With a commander tab (`/kanban commander`) in the workspace, only that tab lists the tickets.
 
 - **Rows:** a ticket that needs you comes first, then one with no progress for 20 minutes, then the ones at work.
 - **↗:** moves Herdr to the ticket's tab.
