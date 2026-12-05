@@ -23,6 +23,7 @@ Answer `y` to add the marketplace, then choose a scope.
 - `/kanban notify on|off`: send a notification when a card or a ticket needs you.
 - `/kanban clear`: empty the board and the closed tickets.
 - `/kanban commander [name|off]`: make this Herdr tab the commander of its workspace. The tab label gets `⌘ ` in front (or becomes `⌘ name`). When a workspace has a commander, only the commander shows the ticket tabs, and a session in another tab of the workspace shows only its own board. `off` removes the mark. You can also rename the tab yourself.
+- `/kanban operation Name [-- prompt]`: open a new Herdr workspace for an operation, for example a batch of tickets, in the folder of this session. Its one tab is the commander `⌘ Name`, with a new Claude that gets the prompt. The tickets that this Claude opens get their tabs in the new workspace. Close the workspace when the operation is done.
 - `/kanban open ABC-123 Title of the ticket [-- prompt]`: open a Herdr tab for a ticket in this workspace, in the folder of this session. The tab has a shell on the left and Claude on the right. The prompt goes to Claude as typed input, never through a shell. A ticket that has a tab already gets that tab focused.
 
 Claude updates the board through its `board` tool. A prompt with no plan shows as one line.

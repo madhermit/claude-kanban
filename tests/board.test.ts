@@ -1374,3 +1374,62 @@ test('a commander tab is the only tab of its workspace that shows the ticket tab
   expect(await command('')).toBe('This tab belongs to a ticket. Make the tab that launches tickets the commander.')
   expect(ran).toEqual([])
 })
+
+test('/kanban operation opens a workspace with its own commander', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h', CLAUDE_CONFIG_DIR: '/h/.claude-work' })
+  on('session.cwd', async () => ({ value: '/repo' }) as never)
+  on('fs.read', async () => {
+    throw new Error('missing')
+  })
+  let rename: object = { result: {} }
+  let started: object = { result: {} }
+  let tabs = [{ tab_id: 'w1:t1', workspace_id: 'w1', label: 'main' }]
+  const ran: string[][] = []
+  on('process.run', async (_, e) => {
+    const argv = [...e.argv]
+    ran.push(argv)
+    const [, noun, verb] = argv
+    const out =
+      noun === 'tab' && verb === 'list' ? { result: { tabs } }
+      : noun === 'agent' && verb === 'start' ? started
+      : noun === 'workspace' && verb === 'create' ? { result: { workspace: { workspace_id: 'w5' }, tab: { tab_id: 'w5:t1' }, root_pane: { pane_id: 'w5:p1' } } }
+      : noun === 'tab' && verb === 'rename' ? rename
+      : { result: {} }
+    return { value: { exitCode: 'error' in out ? 1 : 0, stdout: JSON.stringify(out), stderr: '' } } as never
+  })
+  const operation = async (args: string) => (ran.length = 0, String((await $.command.run({ command: 'kanban', args: `operation${args}` } as never)).text))
+
+  expect(await operation(' IBC  batch 12-04 -- /ship-ready-tickets')).toBe('Opened the operation IBC batch 12-04 in workspace w5, with: /ship-ready-tickets')
+  expect(ran.slice(1)).toEqual([
+    ['herdr', 'workspace', 'create', '--cwd', '/repo', '--label', 'IBC batch 12-04', '--no-focus', '--env', 'CLAUDE_CONFIG_DIR=/h/.claude-work'],
+    ['herdr', 'tab', 'rename', 'w5:t1', '⌘ IBC batch 12-04'],
+    ['herdr', 'agent', 'start', 'op-w5-ibc-batch-12-04', '--kind', 'claude', '--pane', 'w5:p1', '--timeout', '60000'],
+    ['herdr', 'agent', 'prompt', 'w5:p1', '/ship-ready-tickets'],
+    ['herdr', 'workspace', 'focus', 'w5'],
+  ])
+  // With no prompt, Claude waits for the person. The agent's name is one that herdr takes: a
+  // letter first, at most 32 characters, and unique by its workspace. A typed ⌘ goes.
+  expect(await operation(' ⌘ 12-04 A long name for the batch of tickets')).toBe('Opened the operation 12-04 A long name for the batch of tickets in workspace w5.')
+  expect(ran.find(a => a[2] === 'rename')?.[4]).toBe('⌘ 12-04 A long name for the batch of tickets')
+  expect(ran.find(a => a[2] === 'start')?.[3]).toBe('op-w5-12-04-a-long-name-for-the')
+  expect(ran.some(a => a[2] === 'prompt')).toBe(false)
+  // A Claude that waits for the person keeps the workspace; one that cannot start closes it.
+  started = { error: { code: 'agent_not_ready', message: 'blocked during startup' } }
+  expect(await operation(' Trust -- go')).toBe('Opened the operation Trust in workspace w5, but Claude waits for you there (for example, to trust the folder). Send it this prompt yourself: go')
+  started = { error: { code: 'agent_name_taken', message: 'name taken' } }
+  expect(await operation(' Twice')).toBe('Herdr refused: Claude did not start: name taken')
+  expect(ran.at(-1)).toEqual(['herdr', 'workspace', 'close', 'w5'])
+  started = { result: {} }
+  // A failure before Claude starts closes the workspace; no name opens nothing.
+  rename = { error: { code: 'tab_not_found', message: 'no such tab' } }
+  expect(await operation(' Broken')).toBe('Herdr refused: no such tab')
+  expect(ran.at(-1)).toEqual(['herdr', 'workspace', 'close', 'w5'])
+  expect(await operation(' -- go')).toMatch(/^Usage: \/kanban operation/)
+  expect(ran).toEqual([])
+  // A ticket's own session opens no operation.
+  tabs = [{ tab_id: 'w1:t1', workspace_id: 'w1', label: 'ABC-1: Own ticket' }]
+  expect(await operation(' Nested')).toBe('This tab belongs to a ticket. Open operations from a session that is not a ticket.')
+  expect(ran.some(a => a[2] === 'create')).toBe(false)
+})

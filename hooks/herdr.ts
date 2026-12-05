@@ -160,7 +160,7 @@ export async function focusTab($: EngineInterface, tab: string) {
 }
 
 type HerdrReply = {
-  result?: { root_pane?: { pane_id: string }; tab?: { tab_id: string }; pane?: { pane_id: string }; tabs?: HerdrTab[] }
+  result?: { root_pane?: { pane_id: string }; workspace?: { workspace_id: string }; tab?: { tab_id: string }; pane?: { pane_id: string }; tabs?: HerdrTab[] }
   error?: { code?: string; message?: string }
 }
 
@@ -232,28 +232,73 @@ export async function openTicketTab($: EngineInterface, ticket: { id: string; ti
     if (!tab || !shell) throw new Error('Herdr made no tab.')
     const agent = (await herdr($, ['pane', 'split', shell, '--direction', 'right', '--cwd', ticket.cwd, '--no-focus', ...env])).result?.pane?.pane_id
     if (!agent) throw new Error('Herdr made no pane for the agent.')
-    // From here each failure returns and keeps the tab: Claude can still be starting, or wait for the person.
-    // Claude reads a backslash at the end of a line as "go on to the next line".
-    const prompt = ticket.prompt.trim().replace(/\\+$/, '').trim()
-    const left = prompt ? ` Send it this prompt yourself: ${prompt}` : ''
-    try {
-      await herdr($, ['agent', 'start', ticket.id.toLowerCase(), '--kind', 'claude', '--pane', agent, '--timeout', '60000'], 70_000)
-    } catch (error) {
-      const waits = (error as { code?: string }).code === 'agent_not_ready'
-      return `Opened ${label} in tab ${made.result?.tab?.tab_id}, but ${waits ? 'Claude waits for you there (for example, to trust the folder)' : `Claude did not start: ${(error as Error).message}`}.${left}`
-    }
-    if (!prompt) return `Opened ${label} in tab ${made.result?.tab?.tab_id}.`
-    try {
-      await herdr($, ['agent', 'prompt', agent, prompt])
-    } catch (error) {
-      return `Opened ${label} in tab ${made.result?.tab?.tab_id}, but the prompt did not go: ${(error as Error).message}`
-    }
-    return `Opened ${label} in tab ${made.result?.tab?.tab_id}, with: ${prompt}`
+    return (await startClaude($, { pane: agent, name: ticket.id.toLowerCase(), prompt: ticket.prompt, opened: `Opened ${label} in tab ${tab}` })).text
   } catch (error) {
     // A tab with no agent would stand for the ticket and block the next try.
     if (tab) await herdr($, ['tab', 'close', tab]).catch(() => undefined)
     return `Herdr refused: ${(error as Error).message}`
   }
+}
+
+// Opens a workspace for an operation, for example a batch of tickets, in this session's folder:
+// one commander tab "⌘ Name" with a new Claude that gets the prompt. The tickets that this Claude
+// opens get their tabs in the new workspace, and its board shows them. Herdr then shows the workspace.
+export async function openOperation($: EngineInterface, operation: { name: string; cwd: string; prompt: string }) {
+  const here = await findPane($)
+  if (!here) return 'Run /kanban operation in a Claude Code session inside Herdr.'
+  const configDir = await $.env.get('CLAUDE_CONFIG_DIR')
+  const env = configDir ? ['--env', `CLAUDE_CONFIG_DIR=${configDir}`] : []
+  const label = operation.name.replace(COMMANDER, '').trim()
+  if (!label) return 'Give the operation a name.'
+  let workspace: string | undefined
+  try {
+    const tabs = (await herdr($, ['tab', 'list'])).result?.tabs ?? []
+    if (TICKET_TAB.test(tabs.find(t => t.tab_id === here.tab)?.label ?? '')) {
+      return 'This tab belongs to a ticket. Open operations from a session that is not a ticket.'
+    }
+    const made = await herdr($, ['workspace', 'create', '--cwd', operation.cwd, '--label', label, '--no-focus', ...env])
+    workspace = made.result?.workspace?.workspace_id
+    const tab = made.result?.tab?.tab_id
+    const pane = made.result?.root_pane?.pane_id
+    if (!workspace || !tab || !pane) throw new Error('Herdr made no workspace.')
+    await herdr($, ['tab', 'rename', tab, `⌘ ${label}`])
+    // Herdr names each agent once, with 1 to 32 lowercase letters, digits and '-', a letter first.
+    // The workspace id keeps the name unique, and the prefix keeps it apart from a ticket's agent.
+    const name = `op-${workspace}-${label}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32).replace(/-+$/, '')
+    const started = await startClaude($, { pane, name, prompt: operation.prompt, opened: `Opened the operation ${label} in workspace ${workspace}` })
+    // Claude that waits for the person, or is slow to start, keeps the workspace.
+    if (started.failure && started.failure !== 'agent_not_ready' && started.failure !== 'timeout') throw new Error(`Claude did not start: ${started.message}`)
+    await herdr($, ['workspace', 'focus', workspace]).catch(() => undefined)
+    return started.text
+  } catch (error) {
+    // A workspace with no commander is of no use.
+    if (workspace) await herdr($, ['workspace', 'close', workspace]).catch(() => undefined)
+    return `Herdr refused: ${(error as Error).message}`
+  }
+}
+
+// Starts Claude in a shell pane, and types the prompt into it. Each failure returns and keeps the
+// pane: Claude can still be starting, or wait for the person. `opened` starts each answer. A
+// failure to start also gives herdr's code and message.
+async function startClaude($: EngineInterface, agent: { pane: string; name: string; prompt: string; opened: string }): Promise<{ text: string; failure?: string; message?: string }> {
+  // Claude reads a backslash at the end of a line as "go on to the next line".
+  const prompt = agent.prompt.trim().replace(/\\+$/, '').trim()
+  const left = prompt ? ` Send it this prompt yourself: ${prompt}` : ''
+  try {
+    await herdr($, ['agent', 'start', agent.name, '--kind', 'claude', '--pane', agent.pane, '--timeout', '60000'], 70_000)
+  } catch (error) {
+    const failure = (error as { code?: string }).code ?? 'failed'
+    const { message } = error as Error
+    const text = `${agent.opened}, but ${failure === 'agent_not_ready' ? 'Claude waits for you there (for example, to trust the folder)' : `Claude did not start: ${message}`}.${left}`
+    return { text, failure, message }
+  }
+  if (!prompt) return { text: `${agent.opened}.` }
+  try {
+    await herdr($, ['agent', 'prompt', agent.pane, prompt])
+  } catch (error) {
+    return { text: `${agent.opened}, but the prompt did not go: ${(error as Error).message}` }
+  }
+  return { text: `${agent.opened}, with: ${prompt}` }
 }
 
 // The dialog open at the bottom of an agent's screen: from the second rule line above its footer

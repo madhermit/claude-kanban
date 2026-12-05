@@ -5,7 +5,7 @@ import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, Vie
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openOperation, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -261,6 +261,8 @@ async function openCommand($: EngineInterface, args: string) {
   if (!m) return OPEN_USAGE
   return openTicket($, m[1] ?? '', m[2] ?? '', rest.join(' -- '))
 }
+
+const OPERATION_USAGE = 'Usage: /kanban operation Name of the operation [-- prompt for its commander]. The first " -- " starts the prompt.'
 
 // Opens the tab of a ticket for the command and for the open_ticket tool. With no prompt, the
 // workflow's launch prompt.
@@ -831,7 +833,7 @@ export const register: Register = (on, options) => {
     }
     await $.command.register({
       name: 'kanban',
-      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket), /kanban commander [name|off] (only this tab shows the ticket tabs)',
+      description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket), /kanban commander [name|off] (only this tab shows the ticket tabs), /kanban operation Name [-- prompt] (a Herdr workspace with its own commander)',
     })
     await syncSession($)
     // A reload drops the timer of a save not yet made.
@@ -881,6 +883,12 @@ export const register: Register = (on, options) => {
     const arg = e.args.trim()
     const [word, value] = arg.split(/\s+/)
     if (word === 'open') return { text: await openCommand($, arg.slice(4).trim()) }
+    if (word === 'operation') {
+      const [name = '', ...rest] = arg.slice('operation'.length).split(/\s+--\s+|\s+--$/)
+      const label = name.replace(/\s+/g, ' ').trim()
+      if (!label) return { text: OPERATION_USAGE }
+      return { text: await openOperation($, { name: label, cwd: await $.session.cwd(), prompt: rest.join(' -- ') }) }
+    }
     if (word === 'commander') {
       const isOff = value === 'off'
       const text = await markCommander($, !isOff, isOff ? '' : arg.slice('commander'.length).trim())
