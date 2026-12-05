@@ -262,6 +262,16 @@ async function openCommand($: EngineInterface, args: string) {
   return openTicket($, m[1] ?? '', m[2] ?? '', rest.join(' -- '))
 }
 
+const KANBAN_USAGE = 'Usage: /kanban [band|pane], /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt], /kanban commander [name|off], /kanban operation Name [-- prompt].'
+// Opens an operation's workspace for the command and for the open_operation tool.
+async function operationCommand($: EngineInterface, rawName: string, prompt: string) {
+  const name = rawName.replace(/\s+/g, ' ').trim()
+  if (!name) return OPERATION_USAGE
+  return openOperation($, { name, cwd: await $.session.cwd(), prompt })
+}
+
+const OPEN_OPERATION_DESCRIPTION = `Open a new Herdr workspace for an operation, for example a batch of tickets, in the folder of this session. Its one tab is the commander "⌘ Name", with a new Claude that gets the prompt; the ticket tabs that this Claude opens go in the new workspace. Use it only when a skill says so or the person asks for an operation workspace. The new Claude knows only the prompt, so put in it all that it needs.`
+
 const OPERATION_USAGE = 'Usage: /kanban operation Name of the operation [-- prompt for its commander]. The first " -- " starts the prompt.'
 
 // Opens the tab of a ticket for the command and for the open_ticket tool. With no prompt, the
@@ -830,10 +840,24 @@ export const register: Register = (on, options) => {
           required: ['id', 'title'],
         },
       })
+      await $.tool.register({
+        name: 'open_operation',
+        description: OPEN_OPERATION_DESCRIPTION,
+        isDeferred: true,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'The name of the operation and of its workspace, for example "IBC batch 12-04 14:30"' },
+            prompt: { type: 'string', description: 'The first prompt for the commander: all that it knows of the operation' },
+          },
+          required: ['name', 'prompt'],
+        },
+      })
     }
     await $.command.register({
       name: 'kanban',
       description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket), /kanban commander [name|off] (only this tab shows the ticket tabs), /kanban operation Name [-- prompt] (a Herdr workspace with its own commander)',
+      argumentHint: '[band|pane|notify|clear|open|commander|operation]',
     })
     await syncSession($)
     // A reload drops the timer of a save not yet made.
@@ -885,9 +909,7 @@ export const register: Register = (on, options) => {
     if (word === 'open') return { text: await openCommand($, arg.slice(4).trim()) }
     if (word === 'operation') {
       const [name = '', ...rest] = arg.slice('operation'.length).split(/\s+--\s+|\s+--$/)
-      const label = name.replace(/\s+/g, ' ').trim()
-      if (!label) return { text: OPERATION_USAGE }
-      return { text: await openOperation($, { name: label, cwd: await $.session.cwd(), prompt: rest.join(' -- ') }) }
+      return { text: await operationCommand($, name, rest.join(' -- ')) }
     }
     if (word === 'commander') {
       const isOff = value === 'off'
@@ -900,9 +922,16 @@ export const register: Register = (on, options) => {
       if (isOn !== (await read($, view)).notify) await toggleNotify($)
       return { text: isOn ? 'Kanban notifies you when a card waits on you.' : 'Kanban notifications off.' }
     }
+    // A word the board does not know shows the usage, not a board that seems to ignore it.
+    if (arg && arg !== 'pane' && arg !== 'band') return { text: KANBAN_USAGE }
     const placement = arg === 'pane' || arg === 'band' ? arg : (await read($, view)).placement
     await place($, placement)
     return { text: placement === 'pane' ? 'Kanban board in a side pane.' : 'Kanban board above the prompt.' }
+  })
+
+  on('tool.call', { tool: /^mcp__kanban__open_operation$/ }, async ($, e) => {
+    const input = e as unknown as { name?: string; prompt?: string }
+    return { result: await operationCommand($, String(input.name ?? ''), String(input.prompt ?? '')) }
   })
 
   on('tool.call', { tool: /^mcp__kanban__open_ticket$/ }, async ($, e) => {

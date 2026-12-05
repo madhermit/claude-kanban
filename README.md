@@ -28,7 +28,7 @@ Answer `y` to add the marketplace, then choose a scope.
 
 Claude updates the board through its `board` tool. A prompt with no plan shows as one line.
 
-Inside Herdr, Claude also has an `open_ticket` tool, so you can ask it: "open ABC-123 and ABC-124, plan each and wait for me". Claude looks up each title in your tracker when it can, and opens one tab per ticket, as `/kanban open` does.
+Inside Herdr, Claude also has an `open_ticket` tool, so you can ask it: "open ABC-123 and ABC-124, plan each and wait for me". Claude looks up each title in your tracker when it can, and opens one tab per ticket, as `/kanban open` does. It also has an `open_operation` tool, which opens a workspace as `/kanban operation` does, for a skill that runs a batch.
 
 ## Your workflow
 

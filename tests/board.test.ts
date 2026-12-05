@@ -1030,7 +1030,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
   // Inside Herdr the agent gets the tool that opens ticket tabs.
-  expect(tools).toEqual(['board', 'open_ticket'])
+  expect(tools).toEqual(['board', 'open_ticket', 'open_operation'])
   await clock.advance(5000)
   const texts = async (ui: { findAll(q: { type: 'Text' }): Promise<{ text?: string }[]> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
 
@@ -1428,8 +1428,28 @@ test('/kanban operation opens a workspace with its own commander', async ($, on)
   expect(ran.at(-1)).toEqual(['herdr', 'workspace', 'close', 'w5'])
   expect(await operation(' -- go')).toMatch(/^Usage: \/kanban operation/)
   expect(ran).toEqual([])
+  // The agent opens an operation through its open_operation tool, the same way.
+  ran.length = 0
+  rename = { result: {} }
+  const viaTool = await $.tool.call({ tool: 'mcp__kanban__open_operation', name: ' First  batch ', prompt: '/ship-ready-tickets --batch 2' } as never)
+  expect(String(viaTool.result)).toBe('Opened the operation First batch in workspace w5, with: /ship-ready-tickets --batch 2')
+  expect(String((await $.tool.call({ tool: 'mcp__kanban__open_operation', name: ' ', prompt: 'x' } as never)).result)).toMatch(/^Usage/)
   // A ticket's own session opens no operation.
   tabs = [{ tab_id: 'w1:t1', workspace_id: 'w1', label: 'ABC-1: Own ticket' }]
   expect(await operation(' Nested')).toBe('This tab belongs to a ticket. Open operations from a session that is not a ticket.')
   expect(ran.some(a => a[2] === 'create')).toBe(false)
+})
+
+test('/kanban with a word it does not know shows the usage', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HOME: '/h' })
+  on('ui.close', async () => ({ value: undefined }) as never)
+  on('session.cwd', async () => ({ value: '/repo' }) as never)
+  on('fs.read', async () => {
+    throw new Error('missing')
+  })
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  expect(String((await $.command.run({ command: 'kanban', args: 'opration X' } as never)).text)).toMatch(/^Usage: \/kanban \[band\|pane\]/)
+  expect(String((await $.command.run({ command: 'kanban', args: '' } as never)).text)).toBe('Kanban board above the prompt.')
 })
