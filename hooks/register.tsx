@@ -259,6 +259,10 @@ async function pollTickets($: EngineInterface) {
     for (const t of tabsGone) answered.delete(t.tab)
     const gone = tabsGone.filter(t => !isLive(t))
     const shut = await read($, closed)
+    // An agent that stopped, or that exited with its tab still open.
+    const isSettled = (t: Ticket) => (isIdle(t) && t.idleReads >= SETTLED_READS) || t.status === 'none'
+    const settled = found.filter(t => isSettled(t) && !held.some(h => h.tab === t.tab && isSettled(h)))
+    if (latest.isCommander) await nudgeBatch($, latest.label, [...gone, ...settled].map(t => ticketLabel(t.label).id), at)
     // The closed rows keep counting their age with no live ticket left.
     if (found.length === 0 && held.length === 0 && shut.length === 0) return
     await update($, now, () => at)
@@ -274,6 +278,69 @@ async function pollTickets($: EngineInterface) {
   } finally {
     isPolling = false
   }
+}
+
+// A batch of the batch-tickets skill goes on by itself in its commander tab: the plugin runs the
+// next step when a ticket tab of the queue closes or its agent stops, once when the session starts,
+// and each 30 minutes. The command waits until the session is idle. A step that fails comes again a
+// minute later, at most 3 times. The first line of the queue file names its commander tab
+// (`# auto 3 @ ⌘ Name`): the file of an earlier workspace with the same id names a different tab,
+// and starts nothing. A file of an older version names no tab: only its ticket events start a step.
+const NUDGE_DELAY_MS = 10_000
+const NUDGE_RETRY_MS = 60_000
+const NUDGE_RETRIES = 3
+const NUDGE_EVERY_MS = 30 * 60_000
+let nudgeAt: number | undefined
+let lastNudgeAt = 0
+let failures = 0
+let isNudging = false
+let isStarted = false
+let hadQueue = false
+
+// A new session reads the queue as new. A step that is on its way stays: it runs in this session.
+function resetNudge() {
+  nudgeAt = undefined
+  isStarted = false
+  failures = 0
+}
+
+async function nudgeBatch($: EngineInterface, label: string, changed: string[], at: number) {
+  // The first read of a session: a queue file there now is of a batch that ran before it. A file
+  // that the start of a batch writes later gets no step of its own.
+  const isFirst = !isStarted
+  isStarted = true
+  const here = await findPane($)
+  if (!here?.workspace) return
+  const queue = String((await $.fs.read(`${here.folder.replace(/kanban-boards$/, 'kanban-batch')}/${here.workspace}.txt`).catch(() => '')) ?? '')
+  const [head = '', ...lines] = queue.split('\n')
+  const owner = /\s@\s(.+)$/.exec(head)?.[1]?.trim()
+  const isOurs = queue !== '' && (owner === undefined || owner === label.trim())
+  // The hour counts from the first step, or from the time the queue appears.
+  if (!isOurs || !hadQueue) lastNudgeAt = at
+  hadQueue = isOurs
+  if (!isOurs) {
+    nudgeAt = undefined
+    return
+  }
+  const queued = lines.map(line => line.split('|')[1] ?? '')
+  const hasEvent = changed.some(id => queued.includes(id))
+  if (hasEvent) failures = 0
+  if (hasEvent || (owner !== undefined && (isFirst || at - lastNudgeAt > NUDGE_EVERY_MS))) nudgeAt ??= at + NUDGE_DELAY_MS
+  if (nudgeAt === undefined || at < nudgeAt || isNudging) return
+  nudgeAt = undefined
+  lastNudgeAt = at
+  isNudging = true
+  void $.command
+    .run({ command: 'kanban:batch-tickets', args: 'next' })
+    .then(() => {
+      failures = 0
+    })
+    .catch(async () => {
+      if (++failures <= NUDGE_RETRIES) nudgeAt ??= (await $.clock.now()) + NUDGE_RETRY_MS
+    })
+    .finally(() => {
+      isNudging = false
+    })
 }
 
 // The end of an answer that is too long for the feed, from the start of a sentence when one
@@ -915,6 +982,7 @@ export const register: Register = (on, options) => {
     if ((await read($, view)).placement === 'pane') void $.ui.open({ id: PANE, title: 'Kanban' })
     else void $.ui.close({ id: PANE }).catch(() => undefined)
     startTicker($)
+    resetNudge()
     if (!poller && (await findPane($))) poller = $.clock.every(TICKETS_MS, () => void pollTickets($))
     void pruneBoards($).catch(() => undefined)
 

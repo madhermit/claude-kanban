@@ -17,12 +17,12 @@ Each ticket gets a tab in the workspace of the batch. The `open_ticket` tool sta
 
 The arguments:
 
-- The ticket IDs, in their order. A `/` starts the next batch: its tickets start only when each ticket before the `/` is finished or closed. Use a `/` only for a ticket that must wait for an earlier one, for example because the two change the same files.
+- The ticket IDs, in their order. A `/` starts the next batch: its tickets start only when each ticket before the `/` is finished or closed. A `/` before the first ID makes the first tickets batch 2: they wait for the tickets of `--wait`. Use a `/` only for a ticket that must wait for an earlier one, for example because the two change the same files.
 - `--size N`: at most N tickets are at work at the same time (default 3). When one of them is finished or closed, the next ticket starts. The tab of a finished ticket can stay open.
 - `--plan-gate`: each agent writes a plan and waits for the approval of the person. Without it, the mode is `auto`: the agents do not wait for approval.
 - `--wait ABC-8,ABC-9`: these tickets have a tab already. Each one takes a place of `--size` until it is finished or closed, and batch 2 waits for them. A skill gives the tickets that already run, so that not too many agents run at the same time.
 - `--name Name`: the name of the workspace. The default is `<repo> batch <MM-DD HH:MM>` (the local time). `<repo>` is `basename -s .git "$(git remote get-url origin)"`, or the name of the folder when there is no remote.
-- `next`: the ticker. Go to section 4.
+- `next`: the next step. Go to section 4. The kanban plugin runs it in the `⌘` tab that the first line of the queue file names: when a ticket tab of the queue closes or its agent stops, when the session starts, and each 30 minutes. The person can also type it.
 
 When the person names the tickets in words, for example "all the tickets of project X", find them with the tools of the issue tracker. Show the list, and ask one time. Then use these IDs.
 
@@ -41,18 +41,17 @@ The queue files are in `~/.local/state/kanban-batch/`, one for each workspace: `
 
 ## 2. Start
 
-1. Get the title of each ticket with the tools of the issue tracker. When no tool gives a title, use the ID as the title. Load `CronCreate`, `CronList`, and `CronDelete` with `ToolSearch`.
+1. Get the title of each ticket with the tools of the issue tracker. When no tool gives a title, use the ID as the title.
 2. Write the queue file `~/.local/state/kanban-batch/$HERDR_WORKSPACE_ID.txt` (make the folder). When the file exists, a batch can still run in this workspace:
-   - When `CronList` shows the job `/kanban:batch-tickets next`, add the new tickets to the file, and keep its first line. Their batch numbers start at the highest batch number in the file, or at 1 when the file has only batch 0 lines; each `/` of the new arguments adds 1. When the mode or the size of the new tickets is not the one of the first line, tell the person that they run with the mode and the size of the file.
-   - Otherwise, show the person the tickets of the file, and ask one time: add the new tickets after them, or replace the file. A file with no ticker can also be from an earlier workspace with the same ID.
+   - When the first line of the file names the label of this tab, a batch of this tab runs: add the new tickets to the file, and keep its first line. Their batch numbers start at the highest batch number in the file, or at 1 when the file has only batch 0 lines; each `/` of the new arguments adds 1. When the mode or the size of the new tickets is not the one of the first line, tell the person that they run with the mode and the size of the file.
+   - Otherwise, show the person the tickets of the file, and ask one time: add the new tickets after them, or replace the file. The file can be from an earlier workspace with the same ID. When the person adds the tickets, write the label of this tab in the first line.
 
    A new file has these lines:
-   - The first line is `# auto N` or `# plan-gate N`, where N is `--size`. A first line with no N means 3.
+   - The first line is `# auto N @ <label>` or `# plan-gate N @ <label>`, where N is `--size` and `<label>` is the label of this tab (section 1 step 2). A first line with no N means 3. The plugin runs the next step only in the tab of that label.
    - Then one line for each ticket: `<batch>|ABC-123|<title>`. The batches start at 1.
    - Add the line `0|ABC-8|-` for each ticket of `--wait`. Batch 0 always holds the tickets that have a tab.
 3. Launch tickets as section 5 says.
-4. If `CronList` shows no job with the prompt `/kanban:batch-tickets next`, run `CronCreate` with `cron: "7,27,47 * * * *"`, `recurring: true`, and that prompt.
-5. Report as section 6 says.
+4. Report as section 6 says.
 
 ## 3. The state of a ticket
 
@@ -67,23 +66,23 @@ The project can give a status script: `jq -r '.batchStatus // empty' .claude/kan
 
 ## 4. Next
 
-1. Read the queue file. If it does not exist, delete the ticker with `CronDelete`, tell the person, and stop.
-2. For each `retry` line, launch the ticket again as step 4 of section 5 says. When it starts, remove `|retry` from its line.
-3. Get the state of each ticket of batch 0. For each `idle` ticket, get its state from the issue tracker: when the ticket is done, it is `finished`. A `closed` ticket that has a line with a batch number above 0 in a different queue file of `~/.local/state/kanban-batch/` waits for its start there: it is not finished. Remove the line of each ticket that is `finished`, and of each other `closed` ticket. Keep the line of a ticket that waits for its start in a different queue file. Keep a line that ends in `|retry`.
-4. When lines are left, launch tickets as section 5 says. Give one line for each ticket that is `waiting` or `idle`: it waits for the person. Give one line for each ticket that started. Then go to step 6.
-5. When no line is left, delete the ticker with `CronDelete`, and delete the queue file. Tell the person that all the batches are finished. Stop.
-6. If this session has no ticker, for example because the session is new, start it as step 4 of section 2 says.
+1. An older version of this skill made a cron ticker. One time in this session, load `CronList` and `CronDelete` with `ToolSearch`. When `CronList` shows a job with the prompt `/kanban:batch-tickets next`, delete it: the plugin now runs this step.
+2. Read the queue file. If it does not exist, tell the person, and stop. When its first line names no tab, add ` @ <the label of this tab>` to it (section 1 step 2).
+3. For each `retry` line, launch the ticket again as step 4 of section 5 says. When it starts, remove `|retry` from its line.
+4. Get the state of each ticket of batch 0. For each `idle` ticket, get its state from the issue tracker: when the ticket is done, it is `finished`. A `closed` ticket that has a line with a batch number above 0 in a different queue file of `~/.local/state/kanban-batch/` waits for its start there: it is not finished. Remove the line of each ticket that is `finished`, and of each other `closed` ticket. Keep the line of a ticket that waits for its start in a different queue file. Keep a line that ends in `|retry`.
+5. When lines are left, launch tickets as section 5 says. Give one line for each ticket that started or ended. Give one line for each ticket that is `waiting` or `idle`: it waits for the person. When no ticket started or ended, give one short line only, which names the tickets that wait. Stop.
+6. When no line is left, delete the queue file. Tell the person that all the batches are finished. Stop.
 
 Do not answer the question of an agent. Do not close or restart an agent. The person decides.
 
 ## 5. Launch tickets
 
-This section starts no ticker and gives no report. When it ends, go on with the step after the step that sent you here.
+This section gives no report. When it ends, go on with the step after the step that sent you here.
 
 1. The free places are N of the first line, less the number of batch 0 lines. When there is no free place, this section ends.
 2. The next batch is the lowest batch number above 0. When there is none, this section ends. When it is 2 or more and a batch 0 line is left, this section ends: its tickets wait for the tickets before the `/`.
 3. Take the tickets of the next batch in their order, one at a time, until no place is free or the batch has no ticket left:
-   1. Get the state of the ticket (section 3). When it is `unknown`, skip it: it counts as taken in this pass, and the next tick tries it again. When it is not `closed`, change its batch number to 0: it has a tab, and it takes a place.
+   1. Get the state of the ticket (section 3). When it is `unknown`, skip it: it counts as taken in this pass, and the next step tries it again. When it is not `closed`, change its batch number to 0: it has a tab, and it takes a place.
    2. When it is `closed`, get its state from the issue tracker. The queue can be days old. When the ticket is done or canceled, remove its line, tell the person, and take the next ticket.
    3. Otherwise, start it as step 4 says. It takes a place.
 
@@ -92,12 +91,12 @@ This section starts no ticker and gives no report. When it ends, go on with the 
    - `Opened … with: …`: the agent started. Change the batch number of its line to 0.
    - `Opened …, but …`: the tab exists, but the agent has no prompt. Change the batch number to 0. Give the person the reason and the prompt to type.
    - `… has a tab already …`: the ticket runs. Change the batch number to 0.
-   - A different result, for example `Herdr refused: …`: the ticket did not start. Change its line to `0|ABC-123|<title>|retry`. Tell the person the reason. The next tick tries it again.
+   - A different result, for example `Herdr refused: …`: the ticket did not start. Change its line to `0|ABC-123|<title>|retry`. Tell the person the reason. The next step tries it again.
 
 ## 6. Report
 
 Give a table: the batch, the ticket, the tab, and the state. Then tell the person:
 
-- The ticker examines the batch every 20 minutes. When a ticket is `finished` or `closed`, the next ticket starts. The tickets after a `/` wait until each ticket before it is `finished` or `closed`.
+- The kanban plugin runs the next step in this tab when a ticket tab of the queue closes or its agent stops, and each 30 minutes. Keep the label of this tab: the queue file names it. When a ticket is `finished` or `closed`, the next ticket starts. The tickets after a `/` wait until each ticket before it is `finished` or `closed`.
 - A `waiting` or `idle` ticket keeps its place. Answer it in its tab, or close its tab when the ticket is done. When the project has no status script, a closed tab is the only sign that a ticket is done.
-- The ticker lives only in this session. In a new session in this `⌘` tab, `/kanban:batch-tickets next` continues from the queue file. Run it only there: `open_ticket` opens each tab in the workspace of the session that calls it.
+- A new session in this `⌘` tab continues from the queue file by itself. Type `/kanban:batch-tickets next` for a step now, for example after you mark a ticket done in the issue tracker. Run it only in this tab: `open_ticket` opens each tab in the workspace of the session that calls it.

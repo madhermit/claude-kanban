@@ -1410,6 +1410,96 @@ test('/kanban open makes a tab for a ticket in this workspace, with a shell and 
   expect(ran.some(a => a[2] === 'create')).toBe(false)
 })
 
+// About 5 s: the clock moves two hours, and the board reads the tabs every 2 s of it.
+test('a commander runs the next step of its batch when a ticket tab closes or its agent stops', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('ui.close', async () => ({ value: undefined }) as never)
+  on('session.start', async (_, e) => ({ cwd: e.cwd }) as never)
+  on('tool.register', async () => ({ value: undefined }) as never)
+  on('session.id', async () => ({ value: 's-1' }))
+  on('ui.toast', async () => ({ value: undefined }) as never)
+  on('ui.notify', async () => ({ value: { isSent: true, channel: 'terminal' } }) as never)
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h' })
+  // The queue of the batch names its tickets; a stale file of an earlier workspace names others.
+  let queue = '# auto 3 @ ⌘ Batch\n0|ABC-2|Fix the page\n0|ABC-3|Add the API\n0|ABC-4|Drop the flag\n1|ABC-5|Next'
+  on('fs.read', async (_, e) => {
+    if (e.path === '/h/.local/state/kanban-batch/w1.txt' && queue) return { value: queue } as never
+    throw new Error('missing')
+  })
+  const submitted: string[] = []
+  let failures = 0
+  on('command.run', async (_, e) => {
+    submitted.push(`/${e.command} ${e.args}`)
+    if (failures > 0) throw new Error(`failed ${failures--}`)
+    return {} as never
+  })
+  let tabs = [
+    { tab_id: 'w1:t1', workspace_id: 'w1', label: '⌘ Batch' },
+    { tab_id: 'w1:t2', workspace_id: 'w1', label: 'ABC-2: Fix the page' },
+    { tab_id: 'w1:t3', workspace_id: 'w1', label: 'ABC-3: Add the API' },
+    { tab_id: 'w1:t4', workspace_id: 'w1', label: 'ABC-4: Drop the flag' },
+  ]
+  let agents = [
+    { tab_id: 'w1:t2', pane_id: 'w1:p2', name: 'abc-2', agent_status: 'working' },
+    { tab_id: 'w1:t3', pane_id: 'w1:p3', name: 'abc-3', agent_status: 'working' },
+    { tab_id: 'w1:t4', pane_id: 'w1:p4', name: 'abc-4', agent_status: 'working' },
+  ]
+  on('process.run', async (_, e) => {
+    const [, noun, verb] = [...e.argv]
+    const result = verb !== 'list' ? {} : noun === 'tab' ? { tabs } : noun === 'agent' ? { agents } : { panes: [] }
+    return { value: { exitCode: 0, stdout: JSON.stringify({ result }), stderr: '' } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+
+  // A new session goes on with the batch of its queue file, one time.
+  await clock.advance(14_000)
+  expect(submitted).toEqual(['/kanban:batch-tickets next'])
+  await clock.advance(60_000)
+  expect(submitted).toHaveLength(1)
+  // Two tabs that close and an agent that stops, close together, make one step.
+  tabs = tabs.filter(t => t.tab_id !== 'w1:t2' && t.tab_id !== 'w1:t3')
+  await clock.advance(2000)
+  agents = agents.map(a => (a.pane_id === 'w1:p4' ? { ...a, agent_status: 'idle' } : a))
+  await clock.advance(4000)
+  expect(submitted).toHaveLength(1)
+  await clock.advance(10_000)
+  expect(submitted).toHaveLength(2)
+  // An agent that stays stopped makes no other step; after 30 minutes, a step comes anyway.
+  await clock.advance(20 * 60_000)
+  expect(submitted).toHaveLength(2)
+  await clock.advance(11 * 60_000)
+  expect(submitted).toHaveLength(3)
+  // A step that fails comes again a minute later.
+  failures = 1
+  tabs = tabs.filter(t => t.tab_id !== 'w1:t4')
+  await clock.advance(14_000)
+  expect(submitted).toHaveLength(4)
+  await clock.advance(60_000)
+  expect(submitted).toHaveLength(5)
+  // The queue file of an earlier workspace with the same id names a different tab: it starts nothing.
+  tabs = [...tabs, { tab_id: 'w1:t9', workspace_id: 'w1', label: 'ABC-9: Other work' }]
+  queue = '# auto 3 @ ⌘ Old batch\n1|ABC-9|Other work'
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  await clock.advance(31 * 60_000)
+  expect(submitted).toHaveLength(5)
+  // A batch that starts in this session writes its file after the first read: no step of its own.
+  queue = ''
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  await clock.advance(4000)
+  queue = '# auto 3 @ ⌘ Batch\n0|ABC-9|Other work'
+  await clock.advance(60_000)
+  expect(submitted).toHaveLength(5)
+  // A new session goes on with its queue also when no ticket of it has a tab.
+  tabs = tabs.filter(t => t.tab_id === 'w1:t1')
+  queue = '# auto 3 @ ⌘ Batch\n1|ABC-5|Next'
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  await clock.advance(14_000)
+  expect(submitted).toHaveLength(6)
+})
+
 test('a commander tab is the only tab of its workspace that shows the ticket tabs', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)

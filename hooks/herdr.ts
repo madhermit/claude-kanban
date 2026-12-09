@@ -99,7 +99,7 @@ type BoardFile = { tab?: string; token?: string; cards?: Card[]; question?: stri
 // board yet still shows. A ticket's own session lists none, so that its board shows no other ticket.
 // A workspace with a commander tab shows its tickets only there: the other tabs get isHidden.
 // Undefined outside Herdr, or when Herdr did not answer, so that the last list stays.
-export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket[]; openTabs: string[]; isHidden: boolean } | undefined> {
+export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket[]; openTabs: string[]; isHidden: boolean; isCommander: boolean; label: string } | undefined> {
   const here = await findPane($)
   if (!here?.workspace) return undefined
   const tabs = await herdrList<HerdrTab>($, 'tab')
@@ -107,8 +107,8 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
   const openTabs = tabs.map(t => t.tab_id)
   const own = tabs.find(t => t.tab_id === here.tab)?.label ?? ''
   const workspace = tabs.filter(t => t.workspace_id === here.workspace)
-  if (TICKET_TAB.test(own)) return { tickets: [], openTabs, isHidden: false }
-  if (!isCommander(own) && workspace.some(t => isCommander(t.label))) return { tickets: [], openTabs, isHidden: true }
+  if (TICKET_TAB.test(own)) return { tickets: [], openTabs, isHidden: false, isCommander: false, label: own }
+  if (!isCommander(own) && workspace.some(t => isCommander(t.label))) return { tickets: [], openTabs, isHidden: true, isCommander: false, label: own }
   const agents = await herdrList<HerdrAgent>($, 'agent')
   if (!agents) return undefined
   const mine = workspace.filter(t => t.tab_id !== here.tab && TICKET_TAB.test(t.label))
@@ -150,7 +150,7 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
       idleReads: 0,
     })
   }
-  return { tickets, openTabs, isHidden: false }
+  return { tickets, openTabs, isHidden: false, isCommander: isCommander(own), label: own }
 }
 
 // True when Claude waits for background work. Only two lines of the screen tell it: the last
