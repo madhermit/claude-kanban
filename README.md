@@ -16,6 +16,19 @@ The recording shows a commander session and three ticket tabs, each with its own
 
 Answer `y` to add the marketplace, then choose a scope.
 
+## Update
+
+```
+/plugin marketplace update claude-kanban
+/reload-plugins
+```
+
+The first command gets the new version from GitHub. The second loads it into the open session. `/reload-plugins` alone loads the version that is already on your computer.
+
+To get each new version when Claude Code starts, turn on auto-update for `claude-kanban` in `/plugin`, under Marketplaces. It is off by default for a marketplace that Anthropic does not own.
+
+A change to the plugin must increase `version` in `.claude-plugin/plugin.json`. Claude Code does not update to a version that it has already.
+
 ## Use
 
 - `/kanban band`: draw the board above the prompt (the default).
