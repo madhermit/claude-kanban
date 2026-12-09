@@ -274,14 +274,24 @@ const OPEN_OPERATION_DESCRIPTION = `Open a new Herdr workspace for an operation,
 
 const OPERATION_USAGE = 'Usage: /kanban operation Name of the operation [-- prompt for its commander]. The first " -- " starts the prompt.'
 
+// The prompts of a mode when the project gives none: a batch must start each agent.
+const PLAIN_PROMPTS = {
+  auto: 'Work on {id}: {title}. Read the ticket. In a new git worktree of its own, make the change with tests, review it, and commit it. Do not push. Do not wait for my approval; stop and ask only when a decision is mine.',
+  'plan-gate': 'Work on {id}: {title}. Read the ticket and write a plan. Wait for my approval of the plan before you change files, then work in a new git worktree of its own.',
+}
+type Mode = keyof typeof PLAIN_PROMPTS
+
 // Opens the tab of a ticket for the command and for the open_ticket tool. With no prompt, the
-// workflow's launch prompt.
-async function openTicket($: EngineInterface, rawId: string, rawTitle: string, typed: string) {
+// workflow's prompt of the mode: auto (no plan gate) or plan-gate; with no mode, its launch prompt.
+async function openTicket($: EngineInterface, rawId: string, rawTitle: string, typed: string, mode?: Mode) {
   const id = rawId.trim().toUpperCase()
   const title = rawTitle.replace(/\s+/g, ' ').trim()
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(id) || !title) return OPEN_USAGE
   const flow = await readWorkflow($)
-  const prompt = typed.trim() || flow.launchPrompt.replaceAll('{id}', id).replaceAll('{title}', title)
+  const fallback = mode === 'auto' ? flow.autoLaunchPrompt || PLAIN_PROMPTS.auto
+    : mode === 'plan-gate' ? flow.launchPrompt || PLAIN_PROMPTS['plan-gate']
+    : flow.launchPrompt
+  const prompt = typed.trim() || fallback.replaceAll('{id}', id).replaceAll('{title}', title)
   return openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
 }
 
@@ -836,6 +846,7 @@ export const register: Register = (on, options) => {
             id: { type: 'string', description: 'The ticket id, for example ABC-123' },
             title: { type: 'string', description: 'The ticket title, as the tracker has it' },
             prompt: { type: 'string', description: 'Only when the person asked for something specific: the first prompt for the agent in the new tab. Leave it out for the project default.' },
+            mode: { type: 'string', enum: ['auto', 'plan-gate'], description: "For a batch: the project's prompt to work with no plan gate (auto), or to wait for the approval of a plan (plan-gate). Leave it out for one ticket." },
           },
           required: ['id', 'title'],
         },
@@ -935,8 +946,9 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: /^mcp__kanban__open_ticket$/ }, async ($, e) => {
-    const input = e as unknown as { id?: string; title?: string; prompt?: string }
-    return { result: await openTicket($, String(input.id ?? ''), String(input.title ?? ''), String(input.prompt ?? '')) }
+    const input = e as unknown as { id?: string; title?: string; prompt?: string; mode?: string }
+    const mode = input.mode === 'auto' || input.mode === 'plan-gate' ? input.mode : undefined
+    return { result: await openTicket($, String(input.id ?? ''), String(input.title ?? ''), String(input.prompt ?? ''), mode) }
   })
 
   on('tool.call', { tool: /^mcp__kanban__board$/ }, async ($, e) => {

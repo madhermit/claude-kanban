@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { boardToken, typedPrompt } from '../hooks/shared'
-import { openQuestion } from '../hooks/herdr'
+import { openQuestion, ticketView } from '../hooks/herdr'
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns: number, view: { agentId?: string } = {}) => ({
   plugin: 'kanban',
@@ -249,6 +249,14 @@ test('the open question dialog is cut from the bottom of a real Claude Code scre
   // A dialog of another kind, or one with less than two rules in view, is no question.
   expect(openQuestion(real.replace('Enter to select', 'Esc to cancel · Tab to amend'))).toBe('')
   expect(openQuestion(real.replace(`${rule}\n ☐ Color`, ' ☐ Color'))).toBe('')
+})
+
+test('a ticket whose steps are all done is not finished while its agent works', () => {
+  // A ticket agent that puts only its reviews on the board: each card is done, and it works on.
+  const cards = [{ id: 'skill:simplify', title: '/simplify', column: 'done', lane: 'done', kind: 'skill', agents: [], movedAt: 0 }] as never
+  const ticket = { tab: 'w1:t2', label: 'ABC-2: Fix', status: 'working', token: '✓ 1/1', cards, question: '', options: [], pane: 'w1:p2', branch: '', activeAt: 0, feed: [], idleReads: 0 }
+  expect(ticketView(ticket).card.lane).toBe('doing')
+  expect(ticketView({ ...ticket, status: 'idle', idleReads: 2 }).card.lane).toBe('done')
 })
 
 test('outside Herdr a save writes no board file and runs nothing', async ($, on) => {
@@ -993,6 +1001,8 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   const ran: string[] = []
   // What the agent of ABC-2 shows on its screen.
   let screen = ''
+  // What Herdr reads of an idle agent's screen, by pane.
+  const agentScreens: Record<string, string> = {}
   // Claude Code's question dialog, as Herdr reads it: the dialog sits between two rules above its footer.
   const rule = '─'.repeat(40)
   const dialog = (question: string, labels: string[]) =>
@@ -1000,6 +1010,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   on('process.run', async (_, e) => {
     const argv = [...e.argv]
     if (argv[1] === 'pane' && argv[2] === 'read') return { value: { exitCode: 0, stdout: screen, stderr: '' } } as never
+    if (argv[1] === 'agent' && argv[2] === 'read') return { value: { exitCode: 0, stdout: agentScreens[argv[3] ?? ''] ?? '', stderr: '' } } as never
     if (argv[0] === 'git') return { value: { exitCode: 0, stdout: `${(argv[2] ?? '').split('/').pop()}\n`, stderr: '' } } as never
     if (argv[1] === 'agent' && argv[2] === 'get') {
       const status = agents.find(a => a.pane_id === argv[3])?.agent_status
@@ -1201,6 +1212,20 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   setStatus('w1:p10', 'working')
   await clock.advance(2000)
   expect(await eng8()).not.toMatch(/needs you/)
+  // Herdr says idle while the agent waits for a background shell: the ticket still works.
+  agentScreens['w1:p10'] = '● Waiting on Grok.\n\n✻ Crunched for 2m · 1 shell still running\n──\n❯ \n  -- INSERT -- ⏵⏵ auto mode on · 1 shell'
+  setStatus('w1:p10', 'idle')
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(await eng8()).not.toMatch(/needs you/)
+  // Text that only quotes the words is no wait.
+  agentScreens['w1:p10'] = '● The footer said "· 1 shell still running".\n  ⏵⏵ auto mode on'
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(await eng8()).toMatch(/needs you/)
+  delete agentScreens['w1:p10']
+  setStatus('w1:p10', 'working')
+  await clock.advance(2000)
 
   // The session of a ticket shows no other ticket, and the tickets it stops showing did not close.
   tabs = tabs.map(t => (t.tab_id === 'w1:t1' ? { ...t, label: 'ABC-1: Own ticket' } : t))
@@ -1215,7 +1240,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   await ui.press({ key: 'clear-closed' })
   expect((await texts(ui)).some(t => /ABC-2|closed/.test(t))).toBe(false)
   await ui.unmount()
-  expect(notified).toEqual(['ABC-2 needs you: Which lane?', 'ABC-8 needs you'])
+  expect(notified).toEqual(['ABC-2 needs you: Which lane?', 'ABC-8 needs you', 'ABC-8 needs you'])
 })
 
 test('/kanban open makes a tab for a ticket in this workspace, with a shell and its agent', async ($, on) => {
@@ -1298,6 +1323,17 @@ test('/kanban open makes a tab for a ticket in this workspace, with a shell and 
   expect(String(viaTool.result)).toBe('Opened ABC-21: Opened by the agent in tab w1:t9, with: /ticket ABC-21')
   expect(ran.at(-1)).toEqual(['herdr', 'agent', 'prompt', 'w1:p9', '/ticket ABC-21'])
   expect(String((await $.tool.call({ tool: 'mcp__kanban__open_ticket', id: 'not an id', title: 'X' } as never)).result)).toMatch(/^Usage/)
+  // A batch gives a mode: the project's prompt of that mode, else a plain prompt that starts the agent.
+  const batch = async (id: string, mode: string) => {
+    await $.tool.call({ tool: 'mcp__kanban__open_ticket', id, title: 'Batch', mode } as never)
+    return ran.at(-1)?.at(-1)
+  }
+  flow = { launchPrompt: '/ticket {id}', autoLaunchPrompt: '/ticket {id} --auto' }
+  expect(await batch('ABC-22', 'auto')).toBe('/ticket ABC-22 --auto')
+  expect(await batch('ABC-23', 'plan-gate')).toBe('/ticket ABC-23')
+  flow = {}
+  expect(await batch('ABC-24', 'auto')).toMatch(/^Work on ABC-24: Batch\. .*Do not wait for my approval/)
+  expect(await batch('ABC-25', 'plan-gate')).toMatch(/^Work on ABC-25: Batch\. .*Wait for my approval of the plan/)
   // No title, or a session in a ticket's own tab, opens nothing.
   expect(await open('ABC-17')).toMatch(/^Usage: \/kanban open/)
   tabs = tabs.map(t => (t.tab_id === 'w1:t1' ? { ...t, label: 'ABC-1: Own ticket' } : t))

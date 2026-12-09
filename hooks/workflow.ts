@@ -22,6 +22,8 @@ export type Workflow = {
   reviewSkills: string[]
   /** The prompt that `/kanban open` gives Claude in a ticket's tab when none is typed. `{id}` and `{title}` stand for the ticket's. */
   launchPrompt: string
+  /** The prompt for a ticket that runs with no plan gate, for example in a batch. Default: a plain prompt to fix the ticket. */
+  autoLaunchPrompt: string
 }
 
 const DEFAULT: Workflow = {
@@ -29,6 +31,7 @@ const DEFAULT: Workflow = {
   ticketPhases: [],
   reviewSkills: ['code-review', 'simplify', 'security-review'],
   launchPrompt: '',
+  autoLaunchPrompt: '',
 }
 
 // Read again at each use, so that an edit to the file applies at once.

@@ -113,13 +113,17 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
           .catch(() => undefined)) as BoardFile | undefined)
       : undefined
     const board = file?.tab === tab.tab_id ? file : undefined
+    // Herdr says idle while Claude waits for a background shell or agent: that agent still works.
+    const isIdle = agent?.agent_status === 'idle' || agent?.agent_status === 'done'
+    const screen = agent && isIdle ? await $.process.run(['herdr', 'agent', 'read', agent.pane_id, '--source', 'visible'], { timeoutMs: 5000 }) : undefined
+    const status = screen?.exitCode === 0 && waitsForBackground(screen.stdout) ? 'working' : (agent?.agent_status ?? 'none')
     // The worktree shell that ship-ticket opens beside the agent.
     const shell = panes.find(p => p.tab_id === tab.tab_id && !p.agent)
     const folder = shell?.foreground_cwd ?? shell?.cwd
     tickets.push({
       tab: tab.tab_id,
       label: tab.label,
-      status: agent?.agent_status ?? 'none',
+      status,
       token: board?.token ?? '',
       cards: board?.cards ?? [],
       question: board?.question ?? '',
@@ -134,6 +138,16 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
   return { tickets, openTabs, isHidden: false }
 }
 
+// True when Claude waits for background work. Only two lines of the screen tell it: the last
+// status line ("✻ Waiting for 2 background agents to finish", "✻ ... · 1 shell still running")
+// and the footer ("⏵⏵ auto mode on · 1 shell"). Other text can quote these words.
+export function waitsForBackground(screen: string) {
+  const lines = screen.split('\n')
+  const status = lines.filter(l => /^ *✻ /.test(l)).pop() ?? ''
+  const footer = lines.filter(l => /^ *(-- [A-Z]+ -- )?⏵⏵ /.test(l)).pop() ?? ''
+  return /Waiting for \d+ background|\d+ shells? still running/.test(status) || /· \d+ shells?\b/.test(footer)
+}
+
 // An agent read idle once can be between two tool calls; idle on this many reads in a row, it stopped.
 export const SETTLED_READS = 2
 
@@ -141,13 +155,15 @@ export const SETTLED_READS = 2
 // its agent is blocked, or stopped before its work is done (it asked a question), or a step of it
 // waits on the person. An agent with no board and no question that stops waits for its first
 // prompt: it is ready, not waiting. `lead` is the step it works on; `failing`, a check that failed.
+// An agent at work is not finished, also when each step on its board is done: a board can hold
+// only the reviews of the ticket.
 export function ticketView(t: Ticket) {
   const steps = t.cards.filter(c => !isGroupId(c.id))
   const open = steps.filter(c => c.column !== 'done')
   const lead =
     open.find(c => c.column === 'doing') ??
     open.reduce<Card | undefined>((far, c) => (far && laneIndex(far.lane) >= laneIndex(c.lane) ? far : c), undefined)
-  const lane: Lane = lead?.lane ?? (steps.length > 0 ? 'done' : 'queued')
+  const lane: Lane = lead?.lane ?? (steps.length === 0 ? 'queued' : t.status === 'working' ? 'doing' : 'done')
   const isSettled = t.idleReads >= SETTLED_READS
   const isStopped = isSettled && lane !== 'done' && (steps.length > 0 || t.question !== '')
   const isWaiting = t.status === 'blocked' || isStopped || open.some(c => c.column === 'waiting')
