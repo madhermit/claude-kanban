@@ -479,8 +479,8 @@ export async function drawBoard(
     // What a ticket's row says of it, in the few cells after its id: what it waits on, works on,
     // or where its finished work is.
     const ticketState = (t: Ticket): Span => {
-      const { card, lead } = viewOf(t)
-      if (card.column === 'waiting') return { text: 'needs you', color: C.peach, bold: true }
+      const { card, lead, reason } = viewOf(t)
+      if (card.column === 'waiting') return { text: reason ? `needs you · ${clip(reason, 32)}` : 'needs you', color: C.peach, bold: true }
       if (isStale(t)) return { text: `no progress ${ago(t.activeAt)}`, color: C.peach }
       if (t.status === 'none') return { text: 'no agent', color: C.muted }
       if (card.lane === 'done') return { text: t.branch ? `⎇ ${t.branch}` : 'finished', color: C.green }

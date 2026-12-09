@@ -41,6 +41,21 @@ export async function publishToHerdr($: EngineInterface, session: string, cards:
   if (ran.exitCode === 0) lastToken = token
 }
 
+// The board files of the panes that Herdr no longer has, a day after their last write. Herdr can
+// give a pane id out again, so a file of a live pane stays.
+const PRUNE_AFTER_MS = 24 * 3600_000
+export async function pruneBoards($: EngineInterface) {
+  const here = await findPane($)
+  const panes = here ? await herdrList<HerdrPane>($, 'pane') : undefined
+  if (!here || !panes || panes.length === 0) return
+  const live = new Set(panes.map(p => p.pane_id))
+  const before = (await $.clock.now()) - PRUNE_AFTER_MS
+  const stale = (await $.fs.list(here.folder))
+    .filter(f => f.kind === 'file' && f.name.endsWith('.json') && !live.has(f.name.slice(0, -5)) && f.mtimeMs < before)
+    .map(f => `${here.folder}/${f.name}`)
+  if (stale.length > 0) await $.process.run(['rm', '-f', '--', ...stale], { timeoutMs: 5000 })
+}
+
 // A tab opened for a ticket: "ABC-123: Title", with "#<PR> " in front after the PR opens.
 const TICKET_TAB = /^(?:#(\d+) )?([A-Z][A-Z0-9]*-\d+): (.*)$/
 
@@ -168,7 +183,9 @@ export function ticketView(t: Ticket) {
   const isStopped = isSettled && lane !== 'done' && (steps.length > 0 || t.question !== '')
   const isWaiting = t.status === 'blocked' || isStopped || open.some(c => c.column === 'waiting')
   const card: Card = { id: `tab:${t.tab}`, title: t.label, column: isWaiting ? 'waiting' : lane, lane, kind: 'task', agents: [], movedAt: 0 }
-  return { card, lead, failing: open.find(c => c.failing)?.failing }
+  // Why it waits: the note of the step that waits on the person.
+  const reason = open.find(c => c.column === 'waiting' && c.note)?.note
+  return { card, lead, failing: open.find(c => c.failing)?.failing, reason }
 }
 
 export async function focusTab($: EngineInterface, tab: string) {
@@ -363,12 +380,18 @@ export async function answerTicket($: EngineInterface, t: Ticket, choice: number
 // A text as one plain line, with no markdown marks, cut to max characters.
 export function plainText(text: string, max: number): string {
   const plain = text
-    .replace(/^\s*(?:[-*>]|#+|\d+\.)\s*/gm, '')
+    .replace(/^\s*(?:[-*>]|#+(?=\s)|\d+\.)\s*/gm, '')
     .replace(/[*`]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
   return plain.length > max ? `${plain.slice(0, max - 1)}…` : plain
 }
 
-// The question in an agent's last answer: its last paragraph, as one plain line.
-export const lastAsk = (answer: string) => plainText(answer.trim().split(/\n\s*\n/).pop() ?? '', 200)
+// The question in an agent's last answer, as one plain line: its last paragraph that ends in a
+// question mark, else its last paragraph. A list of the choices can follow the question. A
+// heading or a code block is no question.
+export const lastAsk = (answer: string) => {
+  const paragraphs = answer.trim().split(/\n\s*\n/)
+  const asks = (p: string) => p.trim().endsWith('?') && !/^\s*(#+\s|```|    )/.test(p)
+  return plainText(paragraphs.findLast(asks) ?? paragraphs.at(-1) ?? '', 200)
+}

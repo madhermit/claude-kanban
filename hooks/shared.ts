@@ -15,15 +15,19 @@ export const prettyModel = (id: string) => {
 
 // The words a person typed at the start of a turn, or '' when the turn has none: an empty or
 // tagged turn, a /kanban command, or a background-task notification. A notification can come
-// before a typed message in the same turn; then the typed message is the prompt.
+// before a typed message in the same turn; then the typed message is the prompt. A typed slash
+// command comes in tags; its prompt is the command and its arguments.
 const NOTICE_START = '[SYSTEM NOTIFICATION'
 const NOTICE_END = '</task-notification>'
+const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1]?.trim() ?? ''
 export const typedPrompt = (raw: string) => {
   let text = raw.trim()
   if (text.startsWith(NOTICE_START)) {
     const end = text.lastIndexOf(NOTICE_END)
     text = end < 0 ? '' : text.slice(end + NOTICE_END.length).replace(/^\s*<\/system-reminder>/, '').trim()
   }
+  const command = tag(text, 'command-name')
+  if (/^<command-(name|message)>/.test(text) && command) text = `${command} ${tag(text, 'command-args')}`.trim()
   return text.startsWith('<') || text.startsWith('/kanban') ? '' : text
 }
 

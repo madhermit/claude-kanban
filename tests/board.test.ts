@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { boardToken, typedPrompt } from '../hooks/shared'
-import { openQuestion, ticketView } from '../hooks/herdr'
+import { lastAsk, openQuestion, ticketView } from '../hooks/herdr'
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns: number, view: { agentId?: string } = {}) => ({
   plugin: 'kanban',
@@ -919,6 +919,46 @@ test('a background-task notification is no typed prompt, unless a typed message 
   expect(typedPrompt('[SYSTEM NOTIFICATION - NOT USER INPUT] cut short')).toBe('')
   expect(typedPrompt('<task-notification></task-notification>')).toBe('')
   expect(typedPrompt('  fix the save button ')).toBe('fix the save button')
+  // A typed slash command is its name and arguments; a /kanban one is no prompt.
+  const command = (name: string, args: string) => `<command-message>${name.slice(1)}</command-message>\n<command-name>${name}</command-name>\n<command-args>${args}</command-args>\nBase directory for this skill: /x`
+  expect(typedPrompt(command('/ship-ticket', 'ABC-658 --auto'))).toBe('/ship-ticket ABC-658 --auto')
+  expect(typedPrompt(command('/kanban:batch-tickets', 'next'))).toBe('')
+  expect(typedPrompt(command('/ship-ticket', 'fix <Modal> overlap'))).toBe('/ship-ticket fix <Modal> overlap')
+})
+
+test('a subagent run makes no prompt card; a typed slash command heads the group of its cards', async ($, on) => {
+  const clock = mock.clock(on)
+  on('session.model', async () => ({ value: 'claude-opus-5-5' }))
+  const statuses: (string | undefined)[] = []
+  on('ui.status', async (_, e) => (statuses.push(e.text), { value: undefined }) as never)
+  on('session.id', async () => ({ value: 's-1' }))
+  on('turn.start', async (_, e) => ({ turnId: e.turnId }) as never)
+  await $.turn.start({ text: 'You are a domain reviewer. Review the diff.', turnId: 't1', agentId: 'agent-1' } as never)
+  expect((await $.tool.call({ tool: 'mcp__kanban__board' } as never)).result).toBe('Board is empty.')
+
+  await $.turn.start({ text: '<command-message>ship-ticket</command-message>\n<command-name>/ship-ticket</command-name>\n<command-args>ABC-658 --auto</command-args>', turnId: 't2' } as never)
+  await $.tool.call({ tool: 'mcp__kanban__board', group: 'ABC-658 One definition', cards: [{ id: 'st:plan', title: 'Plan', column: 'doing' }] } as never)
+  const ui = await $.ui.mount(pane('terminal', 120))
+  expect(await ui.find({ type: 'Text', text: /^ABC-658 One definition$/ })).toBeDefined()
+  await ui.unmount()
+  // The status line counts a step that waits, and leaves out the columns with none.
+  await $.tool.call({ tool: 'mcp__kanban__board', cards: [{ id: 'st:plan', column: 'waiting' }, { id: 'st:build', title: 'Build', column: 'queued' }] } as never)
+  await clock.advance(1000)
+  expect(statuses.at(-1)).toBe('▦ 1 ⏸ waiting · 1 queued')
+})
+
+test('a waiting ticket says why it waits, and its question is the paragraph that asks', () => {
+  const step = (column: string, note?: string) => ({ id: 'st:plan', title: 'Plan', column, lane: 'doing', kind: 'task', agents: [], movedAt: 0, note })
+  const ticket = { tab: 'w1:t5', label: 'ABC-658: One definition', status: 'idle', idleReads: 2, question: '', options: [], feed: [], cards: [step('waiting', 'Stopped: high-risk money change')] }
+  expect(ticketView(ticket as never).reason).toBe('Stopped: high-risk money change')
+  expect(ticketView({ ...ticket, cards: [step('doing', 'Reading the code')] } as never).reason).toBeUndefined()
+  const answer = 'I stopped before the plan.\n\nQuestion: should I go on with no plan gate?\n\nState:\n- No worktree.\n\nYour options:\n1. Go on.\n2. Gate the plan.'
+  expect(lastAsk(answer)).toBe('Question: should I go on with no plan gate?')
+  expect(lastAsk('Done. All tests pass.\n\nThe branch is pushed.')).toBe('The branch is pushed.')
+  // A heading or a code line that ends in a question mark is no question.
+  expect(lastAsk('Should I push?\n\n## Root cause?\n\nThe cache was stale.')).toBe('Should I push?')
+  expect(lastAsk('#604 is green. Should I merge it?\n\nOptions:\n1. Merge\n2. Wait')).toBe('#604 is green. Should I merge it?')
+  expect(lastAsk('Done.\n\n    const lazy = /\\w+?/')).toBe('const lazy = /\\w+?/')
 })
 
 test('a group starts collapsed in the lane of its open work, and expands to its cards', async ($, on) => {
@@ -958,7 +998,8 @@ test('/ship-ticket leaves the board alone: it can only open the tab of its ticke
   expect(String((await $.tool.call({ tool: 'mcp__kanban__board' } as never)).result)).toBe('a: done')
 })
 
-test('inside Herdr the board shows the ticket tabs of its workspace, each with its board', async ($, on) => {
+// About 4 s: the clock moves 20 minutes, and the board ticks every 250 ms of it.
+test('inside Herdr the board shows the ticket tabs of its workspace, each with its board', { timeoutMs: 15_000 }, async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
   on('session.id', async () => ({ value: 's-1' }))
@@ -973,6 +1014,8 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   const toasts: string[] = []
   on('ui.toast', async (_, e) => (toasts.push(e.text), { value: undefined }) as never)
   mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h' })
+  const statuses: (string | undefined)[] = []
+  on('ui.status', async (_, e) => (statuses.push(e.text), { value: undefined }) as never)
   let isUp = true
   let tabs = [
     { tab_id: 'w1:t1', workspace_id: 'w1', label: 'Own tab' },
@@ -1092,6 +1135,8 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   expect(all.indexOf('ABC-2')).toBeLessThan(all.indexOf('ABC-6'))
   expect(all.some(t => /^\d+ tickets$/.test(t))).toBe(true)
   expect(all).toContain('1 ⏸ needs you')
+  // The status line counts the tickets too: a commander has no cards, and a survey can hide its band.
+  expect(statuses.at(-1)).toMatch(/^\d+ tickets · 1 ⏸ needs you · \d+ working$/)
   // The banner names the question; an agent that stopped with no board waits for its first prompt.
   expect(all).toContain('ABC-2: Which lane?')
   expect(all).toContain('  ready')
@@ -1135,10 +1180,11 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   expect(await answerKeys()).toEqual(['answer-tab:w1:t2-0', 'answer-tab:w1:t2-1'])
   await ui.unmount()
 
-  // After 20 minutes with no sign of work, a working ticket shows no progress.
+  // After 20 minutes with no sign of work, a working ticket shows no progress, also on the status line.
   await clock.advance(20 * 60_000)
   ui = await $.ui.mount(pane('terminal', 160))
   expect((await texts(ui)).some(t => /no progress/.test(t))).toBe(true)
+  expect(statuses.at(-1)).toMatch(/◌ no progress/)
   await ui.unmount()
 
   // A ticket that opens again in a new tab within one read did not close.
@@ -1241,6 +1287,29 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   expect((await texts(ui)).some(t => /ABC-2|closed/.test(t))).toBe(false)
   await ui.unmount()
   expect(notified).toEqual(['ABC-2 needs you: Which lane?', 'ABC-8 needs you', 'ABC-8 needs you'])
+})
+
+test('inside Herdr a new session deletes the board files of gone panes after a day', async ($, on) => {
+  const day = 24 * 3600_000
+  const at = 30 * day
+  const clock = mock.clock(on, { now: at })
+  mock.store(on)
+  on('session.id', async () => ({ value: 's-1' }))
+  on('tool.register', async () => ({ value: undefined }) as never)
+  on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
+  on('ui.close', async () => ({ value: undefined }) as never)
+  on('session.start', async (_, e) => ({ cwd: e.cwd }) as never)
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h' })
+  const file = (name: string, age: number) => ({ name, kind: 'file', size: 1, mtimeMs: at - age })
+  on('fs.list', async () => ({ value: [file('w1:p1.json', 9 * day), file('w9:p2.json', 2 * day), file('w9:p3.json', 3600_000)] }) as never)
+  const ran: string[] = []
+  on('process.run', async (_, e) => {
+    if (e.argv[1] === 'pane' && e.argv[2] === 'list') return { value: { exitCode: 0, stdout: JSON.stringify({ result: { panes: [{ tab_id: 'w1:t1', pane_id: 'w1:p1' }] } }), stderr: '' } } as never
+    return (ran.push(e.argv.join(' ')), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  await clock.advance(10)
+  expect(ran.filter(r => r.startsWith('rm'))).toEqual(['rm -f -- /h/.local/state/kanban-boards/w9:p2.json'])
 })
 
 test('/kanban open makes a tab for a ticket in this workspace, with a shell and its agent', async ($, on) => {

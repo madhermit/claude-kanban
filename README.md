@@ -43,7 +43,7 @@ Claude updates the board through its `board` tool. A prompt with no plan shows a
 
 Inside Herdr, Claude also has an `open_ticket` tool, so you can ask it: "open ABC-123 and ABC-124, plan each and wait for me". Claude looks up each title in your tracker when it can, and opens one tab per ticket, as `/kanban open` does. It also has an `open_operation` tool, which opens a workspace as `/kanban operation` does, for a skill that runs a batch.
 
-To run several tickets as a batch, say "batch these up: ABC-1, ABC-2, ABC-3", or run `/kanban:batch-tickets ABC-1 ABC-2 ABC-3`. The `batch-tickets` skill opens a workspace for the batch. Its commander opens the ticket tabs 3 at a time (`--size N`), and opens the next tickets when the tabs before them are finished or closed. The agents work with no plan gate; `--plan-gate` makes each one wait for your approval of its plan. A different skill can give it a list, for example a skill that finds the tickets that are ready.
+To run several tickets as a batch, say "batch these up: ABC-1, ABC-2, ABC-3", or run `/kanban:batch-tickets ABC-1 ABC-2 ABC-3`. The `batch-tickets` skill opens a workspace for the batch. Its commander keeps at most 3 tickets at work (`--size N`), and opens the next ticket when one of them is finished or closed. A `/` in the list makes the tickets after it wait until each ticket before it is finished or closed, for example when they change the same files. The agents work with no plan gate; `--plan-gate` makes each one wait for your approval of its plan. A different skill can give it a list, for example a skill that finds the tickets that are ready.
 
 ## Your workflow
 

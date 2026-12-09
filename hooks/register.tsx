@@ -5,7 +5,7 @@ import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, Vie
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openOperation, openTicketTab, lastAsk, plainText, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openOperation, openTicketTab, lastAsk, plainText, pruneBoards, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -176,11 +176,42 @@ async function tick($: EngineInterface) {
     ticker?.cancel()
     ticker = undefined
   }
-  const count = (col: Column) => list.filter(c => c.column === col).length
-  const status =
-    list.length === 0
-      ? undefined
-      : `▦ ${count('doing')} doing · ${count('review')} review · ${count('done')} done`
+  await showStatus($, list)
+}
+
+// The status line: the ticket tabs, then this board's cards, each count only when it is not 0.
+// A commander has no cards of its own, and its band gives way to a survey: the line stays.
+// The ticket part changes only when the tickets are read again.
+const counts = (parts: [number, string][]) => parts.filter(([n]) => n > 0).map(([n, text]) => `${n} ${text}`)
+let ticketStatus = ''
+function ticketLine(tabs: Ticket[], at: number) {
+  if (tabs.length === 0) return ''
+  const views = tabs.map(ticketView)
+  const atWork = tabs.filter((t, i) => t.status === 'working' && views[i]?.card.column !== 'waiting')
+  // As the row shows it: an agent at work with no sign of progress for STALE_MS.
+  const isStale = (t: Ticket) => t.activeAt > 0 && at - t.activeAt > STALE_MS
+  return [
+    `${tabs.length} ticket${tabs.length === 1 ? '' : 's'}`,
+    ...counts([
+      [views.filter(v => v.card.column === 'waiting').length, '⏸ needs you'],
+      [atWork.filter(isStale).length, '◌ no progress'],
+      [atWork.filter(t => !isStale(t)).length, 'working'],
+      [views.filter(v => v.card.column === 'done').length, '✓ finished'],
+    ]),
+  ].join(' · ')
+}
+
+async function showStatus($: EngineInterface, list?: Card[]) {
+  list ??= await read($, cards)
+  const count = (col: Column) => list.filter(c => c.column === col && !isGroupId(c.id)).length
+  const cardPart = counts([
+    [count('waiting'), '⏸ waiting'],
+    [count('doing'), 'doing'],
+    [count('review'), 'review'],
+    [count('queued'), 'queued'],
+    [count('done'), 'done'],
+  ]).join(' · ')
+  const status = [ticketStatus, cardPart && `▦ ${cardPart}`].filter(Boolean).join('  ') || undefined
   if (status !== lastStatus) {
     lastStatus = status
     await $.ui.status(status)
@@ -204,6 +235,8 @@ async function pollTickets($: EngineInterface) {
     if (latest.isHidden) {
       if ((await read($, tickets)).length > 0) await update($, tickets, () => [])
       if ((await read($, closed)).length > 0) await clearClosed($)
+      ticketStatus = ''
+      await showStatus($)
       return
     }
     const held = await read($, tickets)
@@ -231,6 +264,8 @@ async function pollTickets($: EngineInterface) {
     await update($, now, () => at)
     if (found.some(t => t.status === 'working')) startTicker($)
     if (JSON.stringify(found) !== JSON.stringify(held)) await update($, tickets, () => found)
+    ticketStatus = ticketLine(found, at)
+    await showStatus($)
     // A ticket that Herdr left out of one list and lists again did not close. A new ticket in a
     // tab id that Herdr gave out again leaves the closed one alone.
     if (shut.some(isLive)) await keepClosed($, (await read($, closed)).filter(c => !isLive(c)))
@@ -881,6 +916,7 @@ export const register: Register = (on, options) => {
     else void $.ui.close({ id: PANE }).catch(() => undefined)
     startTicker($)
     if (!poller && (await findPane($))) poller = $.clock.every(TICKETS_MS, () => void pollTickets($))
+    void pruneBoards($).catch(() => undefined)
 
     return next(e)
   })
@@ -912,7 +948,7 @@ export const register: Register = (on, options) => {
     if (e.args.trim() === 'clear') {
       await resetBoard($)
       await clearClosed($)
-      await $.ui.status(undefined)
+      await showStatus($)
       return { text: 'Kanban board cleared.' }
     }
     const arg = e.args.trim()
@@ -1030,7 +1066,9 @@ export const register: Register = (on, options) => {
   // Each typed prompt gets a card, so the board shows work even when the model never calls the tool.
   on('turn.start', async ($, e, next) => {
     await syncSession($)
-    if (!e.agentId) await setQuestion($, '')
+    // A subagent's run starts a turn too, with its prompt as the text: no person typed it.
+    if (e.agentId) return next(e)
+    await setQuestion($, '')
     const text = typedPrompt(e.text)
     const started = await next(e)
     if (text === '') return started
