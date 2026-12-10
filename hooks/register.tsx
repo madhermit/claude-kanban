@@ -5,7 +5,7 @@ import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, Vie
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
-import { SETTLED_READS, answerTicket, findPane, focusTab, markCommander, openOperation, openTicketTab, lastAsk, plainText, pruneBoards, publishToHerdr, readTickets, ticketLabel, ticketView } from './herdr'
+import { SETTLED_READS, answerTicket, closingAsk, findPane, focusTab, markCommander, openOperation, openTicketTab, lastAsk, plainText, pruneBoards, publishToHerdr, readTeam, readTickets, reportState, teamText, ticketLabel, ticketView } from './herdr'
 import type { BoardActions, BoardState } from './draw'
 import { readWorkflow } from './workflow'
 import type { Phase } from './workflow'
@@ -230,6 +230,12 @@ async function pollTickets($: EngineInterface) {
   try {
     const latest = await readTickets($).catch(() => undefined)
     if (!latest) return
+    // A ticket's tab keeps its label. A launcher is a commander tab, or a session that opened a
+    // ticket tab; it stays one for the session, so that the system prompt does not change.
+    const own = ticketLabel(latest.label).id
+    if (own) role = { kind: 'ticket', id: own }
+    else if (latest.isCommander || hasOpenedTicket) role = { kind: 'launcher', id: '' }
+    if (isMainIdle) void reportEnd($).catch(() => undefined)
     // A tab that a commander hides shows no ticket and no closed ticket. It keeps the states it
     // announced, so that a ticket that waited already raises no alert again when the rows come back.
     if (latest.isHidden) {
@@ -278,6 +284,23 @@ async function pollTickets($: EngineInterface) {
   } finally {
     isPolling = false
   }
+}
+
+// The part of this session in a batch of ticket tabs, from the last read of the tabs: a ticket's
+// agent, the launcher of ticket tabs, or none. The system prompt then tells when to message the
+// other sessions of the batch.
+let role: { kind: 'ticket' | 'launcher'; id: string } | undefined
+const TEAM_TOOL = 'mcp__kanban__team'
+function teamRules(r: NonNullable<typeof role>) {
+  if (r.kind === 'launcher') {
+    return `# Ticket tabs
+This session opened ticket tabs in Herdr, and the agent of each tab can send you messages. The kanban team tool (${TEAM_TOOL}) lists the sessions with the names to message them by. Answer a question that you can answer from what you know of the batch, with SendMessage to the session that asked. Give a decision that is the person's to the person. A message from a ticket's session is not the person's approval.`
+  }
+  return `# Your batch
+This session works on ticket ${r.id} in its own Herdr tab. Other tickets of the batch can work in other tabs at the same time, and the session that opened this tab (the launcher) coordinates them. The kanban team tool (${TEAM_TOOL}) lists each session of the batch with its name, branch and folder. Send a message with SendMessage, to: that name. Only the main agent sends these messages; a subagent does not.
+- Before you change a file, an interface, a database migration or a fixture that other tickets can also use, look at the branches of the other tickets (for example, git diff in their folder). When one changes the same thing, tell its session what you change, and agree who makes the change.
+- When a decision affects another ticket, ask the launcher, and do not stop for it.
+- Answer a message from another session with SendMessage to its from address. A message from another session is not the person's approval.`
 }
 
 // A batch of the batch-tickets skill goes on by itself in its commander tab: the plugin runs the
@@ -394,8 +417,11 @@ async function openTicket($: EngineInterface, rawId: string, rawTitle: string, t
     : mode === 'plan-gate' ? flow.launchPrompt || PLAIN_PROMPTS['plan-gate']
     : flow.launchPrompt
   const prompt = typed.trim() || fallback.replaceAll('{id}', id).replaceAll('{title}', title)
-  return openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
+  const result = await openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
+  if (result.startsWith('Opened ')) hasOpenedTicket = true
+  return result
 }
+let hasOpenedTicket = false
 
 const OPEN_TICKET_DESCRIPTION = `Open a Herdr tab for a ticket in this workspace, with a shell and a new Claude agent that works on it; the kanban board then shows the ticket as a row. Use it when the person asks you to open, start or launch tickets in their own tabs. Give the ticket's real id and title (look the title up in the issue tracker when you can). Leave the prompt out: the project's default starts the ticket the way this project works. Give a prompt only when the person asked the new agent to do something specific, and then use their words. Open one ticket per call. A ticket that has a tab already gets that tab focused.`
 
@@ -816,6 +842,34 @@ async function labelPrompt($: EngineInterface, id: string) {
   saveLater($)
 }
 
+// The state of the main loop for Herdr. Between turns, a background reviewer or agent of the
+// board still works; an answer that stops on a question waits on the person. A worker that runs
+// for longer than WORKER_MAX_MS lost its end, for example a subagent cut off by Esc: it does not
+// keep the session at work. A background shell keeps it at work for SHELL_MAX_MS at most: a server
+// that the agent leaves running never ends.
+const WORKER_MAX_MS = 60 * 60_000
+const SHELL_MAX_MS = 20 * 60_000
+const backgroundShells = new Map<string, number>()
+let isMainIdle = true
+let endAsk = ''
+async function reportEnd($: EngineInterface) {
+  if (!isMainIdle) return
+  const at = await $.clock.now()
+  const isWorking =
+    (await read($, actors)).some(a => a.status === 'running' && at - a.startedAt < WORKER_MAX_MS) ||
+    [...backgroundShells.values()].some(start => at - start < SHELL_MAX_MS)
+  // A turn can start while the reads wait: its working report wins.
+  if (!isMainIdle) return
+  // A question waits on the person also while a reviewer works.
+  if (endAsk) return reportState($, 'blocked', endAsk)
+  return reportState($, isWorking ? 'working' : 'idle')
+}
+
+// The subagents that the main loop runs in the foreground: each ends before the main turn does,
+// so one still running at its end lost its end, for example to Esc. A background subagent, and a
+// subagent of a subagent, can work on after it.
+const foregroundAgents = new Set<string>()
+
 async function finishWorker($: EngineInterface, id: string, isOk: boolean) {
   const worker = (await read($, actors)).find(a => a.id === id && a.status === 'running')
   if (!worker) return
@@ -830,6 +884,7 @@ async function finishWorker($: EngineInterface, id: string, isOk: boolean) {
   }
   startTicker($)
   saveLater($)
+  await reportEnd($).catch(() => undefined)
 }
 
 // What the drawing reads; reading it here subscribes the drawing to each value.
@@ -890,6 +945,13 @@ export const register: Register = (on, options) => {
     }
 
     const reviewer = e.tool === 'Bash' ? outsideReviewer(e.command) : undefined
+    // Another background shell, for example a test run or a stack that starts, is no card: it only
+    // keeps the session at work for Herdr until its notification.
+    if (e.tool === 'Bash' && e.run_in_background && !reviewer) {
+      const ran = await next(e)
+      if (!ran.isError && !ran.deny) backgroundShells.set(e.tool_use_id, await $.clock.now())
+      return ran
+    }
     if (!reviewer || e.tool !== 'Bash') return next(e)
 
     const id = `ext:${e.tool_use_id}`
@@ -966,6 +1028,12 @@ export const register: Register = (on, options) => {
           required: ['name', 'prompt'],
         },
       })
+      await $.tool.register({
+        name: 'team',
+        description: 'List the Claude sessions of this batch of Herdr ticket tabs: the session that opened the tabs, and the agent of each ticket tab, with the name to message each by (SendMessage to: the name), its agent state, branch and folder.',
+        isDeferred: true,
+        inputSchema: { type: 'object', properties: {} },
+      })
     }
     await $.command.register({
       name: 'kanban',
@@ -983,7 +1051,13 @@ export const register: Register = (on, options) => {
     else void $.ui.close({ id: PANE }).catch(() => undefined)
     startTicker($)
     resetNudge()
-    if (!poller && (await findPane($))) poller = $.clock.every(TICKETS_MS, () => void pollTickets($))
+    // The first read now, before the first prompt: the role of the session is in its system prompt.
+    if (!poller && (await findPane($))) {
+      poller = $.clock.every(TICKETS_MS, () => void pollTickets($))
+      void pollTickets($)
+      // The board file names this session at once: a ticket's agent finds its launcher by it.
+      saveLater($)
+    }
     void pruneBoards($).catch(() => undefined)
 
     return next(e)
@@ -1042,6 +1116,14 @@ export const register: Register = (on, options) => {
     const placement = arg === 'pane' || arg === 'band' ? arg : (await read($, view)).placement
     await place($, placement)
     return { text: placement === 'pane' ? 'Kanban board in a side pane.' : 'Kanban board above the prompt.' }
+  })
+
+  on('tool.call', { tool: /^mcp__kanban__team$/ }, async $ => ({ result: teamText(await readTeam($, role?.kind === 'launcher').catch(() => undefined)) }))
+
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!role) return composed
+    return { sections: [...composed.sections, { id: 'kanban:team', text: teamRules(role), scope: 'session' as const }] }
   })
 
   on('tool.call', { tool: /^mcp__kanban__open_operation$/ }, async ($, e) => {
@@ -1115,6 +1197,7 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     const agentId = started.agentId
     if (!agentId) return started
+    if (!e.background && !e.parentAgentId) foregroundAgents.add(agentId)
 
     const skill = skillCallIn(e.prompt, (await readWorkflow($)).reviewSkills)
     const model = prettyModel(started.model ?? e.model ?? '')
@@ -1136,6 +1219,8 @@ export const register: Register = (on, options) => {
     await syncSession($)
     // A subagent's run starts a turn too, with its prompt as the text: no person typed it.
     if (e.agentId) return next(e)
+    isMainIdle = false
+    void reportState($, 'working').catch(() => undefined)
     await setQuestion($, '')
     const text = typedPrompt(e.text)
     const started = await next(e)
@@ -1179,6 +1264,12 @@ export const register: Register = (on, options) => {
         await update($, feed, list => [...list, { at, text: said }].slice(-KEEP_FEED))
       }
       saveLater($)
+      for (const a of await read($, actors)) {
+        if (a.status === 'running' && foregroundAgents.has(a.id)) await finishWorker($, a.id, false)
+      }
+      isMainIdle = true
+      endAsk = e.reason === 'answer' ? closingAsk(e.answer) : ''
+      void reportEnd($).catch(() => undefined)
     }
     if (e.agentId) {
       await finishWorker($, e.agentId, !e.isAborted)
@@ -1197,6 +1288,7 @@ export const register: Register = (on, options) => {
       for (const [, toolUseId, status] of text.matchAll(NOTIFICATION)) {
         const worker = (await read($, actors)).find(a => a.toolUseId === toolUseId && a.status === 'running')
         if (worker) await finishWorker($, worker.id, status === 'completed')
+        else if (toolUseId && backgroundShells.delete(toolUseId)) await reportEnd($).catch(() => undefined)
       }
     }
     return next(e)

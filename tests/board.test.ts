@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { boardToken, typedPrompt } from '../hooks/shared'
-import { lastAsk, openQuestion, ticketView } from '../hooks/herdr'
+import { closingAsk, lastAsk, openQuestion, ticketView } from '../hooks/herdr'
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns: number, view: { agentId?: string } = {}) => ({
   plugin: 'kanban',
@@ -236,6 +236,183 @@ test('inside Herdr the board file carries the question the agent asked the perso
   await clock.advance(1000)
   const cut = files.at(-1)?.feed.at(-1)?.text ?? ''
   expect([cut.startsWith('…The date column'), cut.endsWith('All 12 tests pass.')]).toEqual([true, true])
+})
+
+test('inside Herdr the agent reports working, idle, or blocked on its question, and works while a background job runs', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('session.id', async () => ({ value: 's-1' }))
+  on('session.model', async () => ({ value: 'claude-opus-5-5' }))
+  mock.env(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p2', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1', HOME: '/h' })
+  const states: string[] = []
+  on('process.run', async (_, e) => {
+    const argv = [...e.argv]
+    if (argv[2] === 'report-agent') {
+      expect(argv.slice(0, 9)).toEqual(['herdr', 'pane', 'report-agent', 'w1:p2', '--source', 'custom:kanban', '--agent', 'claude', '--state'])
+      states.push([argv[9], ...argv.slice(13)].join(' '))
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('turn.complete', async () => ({ text: '' }) as never)
+  on('turn.start', async (_, e) => ({ turnId: e.turnId }) as never)
+  on('tool.call', { tool: 'Bash' }, async () => ({ result: { stdout: 'started', stderr: '', interrupted: false } }) as never)
+  const flush = () => clock.advance(1000)
+  on('agent.spawn', async (_, e) => ({ model: 'haiku', agentId: `sub-${e.tool_use_id}` }))
+  on('session.cwd', async () => ({ value: '/repo' }) as never)
+  on('fs.read', async () => {
+    throw new Error('missing')
+  })
+  const turn = async (id: string, answer: string, reason = 'answer') => {
+    await $.turn.start({ text: 'go', turnId: id } as never)
+    await $.turn.complete({ answer, reason, isAborted: reason !== 'answer', turnId: id, durationMs: 1 } as never)
+    await flush()
+  }
+
+  await turn('t1', 'All 12 tests pass.')
+  // An answer that stops on a question waits on the person; its question goes with it.
+  await turn('t2', 'The plan has two parts.\n\nShould I start the build?\n\n- Yes\n- No')
+  // A question inside a paragraph that goes on asks nothing, and an interrupted turn waits on nothing.
+  await turn('t3', 'Why did it fail? The cache was stale.\n\nI fixed it.\n\nThe tests pass.\n\nPR #12 is open.')
+  await turn('t4', 'Go on?', 'aborted')
+  expect(states).toEqual(['working', 'idle', 'working', 'blocked Should I start the build?', 'working', 'idle', 'working', 'idle'])
+
+  // A turn that starts a background reviewer ends at work, until the reviewer reports.
+  states.length = 0
+  await $.turn.start({ text: 'review', turnId: 't5' } as never)
+  await $.tool.call({ tool: 'mcp__kanban__board', clear: true, cards: [{ id: 'rev', title: 'Review', column: 'doing' }] } as never)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 't-grok', command: 'grok -p "/code-review" --trust', description: 'Grok review', run_in_background: true } as never)
+  await $.turn.complete({ answer: 'Grok runs.', reason: 'answer', isAborted: false, turnId: 't5', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working'])
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: '<task-notification><tool-use-id>t-grok</tool-use-id><status>completed</status></task-notification>' }] } } as never).catch(() => undefined)
+  await flush()
+  expect(states).toEqual(['working', 'idle'])
+
+  // A background shell, for example a stack that starts, keeps the session at work until its
+  // notification, and for 20 minutes at most.
+  states.length = 0
+  await $.turn.start({ text: 'stack', turnId: 't5b' } as never)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 't-stack', command: 'bin/stack up', description: 'Start the stack', run_in_background: true } as never)
+  await $.turn.complete({ answer: 'Waiting for the stack.', reason: 'answer', isAborted: false, turnId: 't5b', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working'])
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: '<task-notification><tool-use-id>t-stack</tool-use-id><status>completed</status></task-notification>' }] } } as never).catch(() => undefined)
+  await flush()
+  expect(states).toEqual(['working', 'idle'])
+  states.length = 0
+  await $.turn.start({ text: 'serve', turnId: 't5c' } as never)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 't-serve', command: 'pnpm dev', description: 'Serve', run_in_background: true } as never)
+  await $.turn.complete({ answer: 'It serves.', reason: 'answer', isAborted: false, turnId: 't5c', durationMs: 1 } as never)
+  await flush()
+  await clock.advance(20 * 60_000)
+  await $.turn.start({ text: 'x', turnId: 't5d' } as never)
+  await $.turn.complete({ answer: 'Done.', reason: 'answer', isAborted: false, turnId: 't5d', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working', 'idle'])
+
+  // A question waits on the person also while a reviewer works.
+  states.length = 0
+  await $.turn.start({ text: 'review', turnId: 't6' } as never)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 't-grok2', command: 'grok -p "/code-review" --trust', description: 'Grok review', run_in_background: true } as never)
+  await $.turn.complete({ answer: 'Grok runs. Merge it?', reason: 'answer', isAborted: false, turnId: 't6', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working', 'blocked Grok runs. Merge it?'])
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: '<task-notification><tool-use-id>t-grok2</tool-use-id><status>completed</status></task-notification>' }] } } as never).catch(() => undefined)
+
+  // A subagent that Esc cut off ends with the turn that started it; a background one works on.
+  const spawn = (id: string, background = false) => $.agent.spawn({ tool_use_id: id, prompt: 'Look', description: 'Look around', subagentType: 'Explore', provider: { kind: 'core' }, parentModel: 'claude-opus-5-5', background, fork: false } as never)
+  states.length = 0
+  await $.turn.start({ text: 'look', turnId: 't7' } as never)
+  await spawn('t-fg')
+  await $.turn.complete({ answer: '', reason: 'aborted', isAborted: true, turnId: 't7', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working', 'idle'])
+  await $.turn.start({ text: 'look', turnId: 't8' } as never)
+  await spawn('t-bg', true)
+  await $.turn.complete({ answer: 'It runs.', reason: 'answer', isAborted: false, turnId: 't8', durationMs: 1 } as never)
+  await flush()
+  expect(states).toEqual(['working', 'idle', 'working'])
+})
+
+test("a ticket's agent lists its batch with the name of each session, and its prompt says when to message them", async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('session.id', async () => ({ value: 's-eng2' }))
+  on('tool.register', async () => ({ value: undefined }) as never)
+  on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
+  on('ui.close', async () => ({ value: undefined }) as never)
+  on('session.start', async (_, e) => ({ cwd: e.cwd }) as never)
+  on('prompt.compose', async () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' }] }) as never)
+  let env: Record<string, string> = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p3', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t2', HOME: '/h', CLAUDE_CONFIG_DIR: '/h/.cc', KANBAN_LAUNCHER_PANE: 'w1:p1' }
+  on('env.get', async (_, e) => ({ value: env[e.name] }) as never)
+  const tabs = [
+    { tab_id: 'w1:t1', workspace_id: 'w1', label: '⌘ Batch' },
+    { tab_id: 'w1:t2', workspace_id: 'w1', label: 'ABC-2: Fix the page' },
+    { tab_id: 'w1:t3', workspace_id: 'w1', label: '#45 ABC-3: Add the API' },
+    { tab_id: 'w2:t4', workspace_id: 'w2', label: 'ABC-9: Other workspace' },
+  ]
+  const agents = [
+    { tab_id: 'w1:t1', pane_id: 'w1:p1', name: 'op-w1-batch', agent_status: 'idle' },
+    { tab_id: 'w1:t2', pane_id: 'w1:p3', name: 'abc-2', agent_status: 'working' },
+    { tab_id: 'w1:t3', pane_id: 'w1:p5', name: 'abc-3', agent_status: 'blocked' },
+  ]
+  const panes = [{ tab_id: 'w1:t3', pane_id: 'w1:p4', agent: null, cwd: '/repo/abc-3' }]
+  on('process.run', async (_, e) => {
+    const [cli, noun, verb] = [...e.argv]
+    if (cli === 'git') return { value: { exitCode: 0, stdout: 'hunter-abc-3\n', stderr: '' } } as never
+    const result = verb !== 'list' ? {} : noun === 'tab' ? { tabs } : noun === 'agent' ? { agents } : { panes }
+    return { value: { exitCode: 0, stdout: JSON.stringify({ result }), stderr: '' } } as never
+  })
+  // Claude Code's list of sessions by name, and the board file of each pane with its session.
+  const files: Record<string, string> = {
+    '/h/.cc/sessions/11.json': JSON.stringify({ sessionId: 's-cmd', name: 'first-app-c2' }),
+    '/h/.cc/sessions/12.json': JSON.stringify({ sessionId: 's-eng2', name: 'ABC-2' }),
+    '/h/.cc/sessions/13.json': JSON.stringify({ sessionId: 's-eng3', name: 'ABC-3' }),
+    '/h/.local/state/kanban-boards/w1:p1.json': JSON.stringify({ tab: 'w1:t1', session: 's-cmd' }),
+    // The tab of the board file decides: with a pane id that Herdr gave out again, the session is
+    // the one of the earlier ticket, and the name falls back to the ticket id.
+    '/h/.local/state/kanban-boards/w1:p5.json': JSON.stringify({ tab: 'w1:t9', session: 's-cmd' }),
+  }
+  on('fs.list', async (_, e) => ({ value: e.path === '/h/.cc/sessions' ? ['11.json', '12.json', '13.json'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: 0 })) : [] }) as never)
+  on('fs.read', async (_, e) => {
+    const text = files[e.path]
+    if (text) return { value: text } as never
+    throw new Error('missing')
+  })
+
+  const team = String((await $.tool.call({ tool: 'mcp__kanban__team' } as never)).result)
+  expect(team.split('\n')).toEqual([
+    'The sessions of this batch. Send a message with the SendMessage tool, to: the name.',
+    '- launcher (tab "⌘ Batch") · name "first-app-c2" · agent idle',
+    '- ABC-2: Fix the page · you · agent working',
+    '- ABC-3: Add the API · name "ABC-3" · agent blocked, branch hunter-abc-3, folder /repo/abc-3',
+  ])
+
+  // Once the board reads its tab, the system prompt of a ticket's agent says when to message.
+  const rules = async () => (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as never)).sections.find(s => s.id === 'kanban:team')?.text ?? ''
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  await clock.advance(2000)
+  const ticket = await rules()
+  expect([ticket.includes('works on ticket ABC-2'), ticket.includes('mcp__kanban__team'), ticket.includes('ask the launcher')]).toEqual([true, true, true])
+
+  // The launcher of the tabs gets its own rules, and lists itself as you.
+  env = { ...env, HERDR_PANE_ID: 'w1:p1', HERDR_TAB_ID: 'w1:t1', KANBAN_LAUNCHER_PANE: '' }
+  await clock.advance(2000)
+  expect((await rules()).includes('This session opened ticket tabs')).toBe(true)
+  const own = String((await $.tool.call({ tool: 'mcp__kanban__team' } as never)).result)
+  expect(own.split('\n')[1]).toBe('- launcher (tab "⌘ Batch") · you · agent idle')
+})
+
+test('an answer stops on its last question paragraph, also when notes follow it', () => {
+  expect(closingAsk('Which approach?\n\n1. Small\n\n2. Medium\n\n3. Large')).toBe('Which approach?')
+  expect(closingAsk('Should I start?\n\n- Yes\n- No')).toBe('Should I start?')
+  // As ENG-2150 stopped: the question, its choices, then notes and a sentence with a question inside.
+  expect(closingAsk('I stopped.\n\nWhich fix do you want?\n- Airtable\n- Code\n\nThe notes have the snippets.\n\nAlso open: does it show as a diff? Old ones keep the widths.')).toBe('Which fix do you want? Airtable Code')
+  expect(closingAsk('Why did it fail? The cache was stale.\n\nI fixed it.')).toBe('')
+  expect(closingAsk('All done.')).toBe('')
+  expect(closingAsk('Done.\n\n**Should I proceed?**')).toBe('Should I proceed?')
+  expect(closingAsk('Which one?\n- A\n- B')).toBe('Which one? A B')
+  expect(closingAsk('Push it? (yes/no)')).toBe('Push it? (yes/no)')
 })
 
 test('the open question dialog is cut from the bottom of a real Claude Code screen', () => {
@@ -1084,7 +1261,7 @@ test('inside Herdr the board shows the ticket tabs of its workspace, each with i
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
   // Inside Herdr the agent gets the tool that opens ticket tabs.
-  expect(tools).toEqual(['board', 'open_ticket', 'open_operation'])
+  expect(tools).toEqual(['board', 'open_ticket', 'open_operation', 'team'])
   await clock.advance(5000)
   const texts = async (ui: { findAll(q: { type: 'Text' }): Promise<{ text?: string }[]> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
 
@@ -1350,8 +1527,9 @@ test('/kanban open makes a tab for a ticket in this workspace, with a shell and 
   expect(await open("abc-12 Fix the user's login -- /ticket ABC-12")).toBe("Opened ABC-12: Fix the user's login in tab w1:t9, with: /ticket ABC-12")
   expect(ran.slice(1)).toEqual([
     ['herdr', 'tab', 'create', '--workspace', 'w1', '--cwd', '/repo', '--label', "ABC-12: Fix the user's login", '--no-focus', ...env],
-    ['herdr', 'pane', 'split', 'w1:p8', '--direction', 'right', '--cwd', '/repo', '--no-focus', ...env],
-    ['herdr', 'agent', 'start', 'abc-12', '--kind', 'claude', '--pane', 'w1:p9', '--timeout', '60000'],
+    ['herdr', 'pane', 'split', 'w1:p8', '--direction', 'right', '--cwd', '/repo', '--no-focus', ...env, '--env', 'KANBAN_LAUNCHER_PANE=w1:p1'],
+    // The session gets the ticket's name, so that other sessions can message it.
+    ['herdr', 'agent', 'start', 'abc-12', '--kind', 'claude', '--pane', 'w1:p9', '--timeout', '60000', '--', '--name', 'ABC-12'],
     ['herdr', 'agent', 'prompt', 'w1:p9', '/ticket ABC-12'],
   ])
   // A prompt goes to Claude as one argument, never through a shell; a backslash at its end goes.
@@ -1600,7 +1778,7 @@ test('/kanban operation opens a workspace with its own commander', async ($, on)
   expect(ran.slice(1)).toEqual([
     ['herdr', 'workspace', 'create', '--cwd', '/repo', '--label', 'IBC batch 12-04', '--no-focus', '--env', 'CLAUDE_CONFIG_DIR=/h/.claude-work'],
     ['herdr', 'tab', 'rename', 'w5:t1', '⌘ IBC batch 12-04'],
-    ['herdr', 'agent', 'start', 'op-w5-ibc-batch-12-04', '--kind', 'claude', '--pane', 'w5:p1', '--timeout', '60000'],
+    ['herdr', 'agent', 'start', 'op-w5-ibc-batch-12-04', '--kind', 'claude', '--pane', 'w5:p1', '--timeout', '60000', '--', '--name', 'IBC batch 12-04'],
     ['herdr', 'agent', 'prompt', 'w5:p1', '/ship-ready-tickets'],
     ['herdr', 'workspace', 'focus', 'w5'],
   ])

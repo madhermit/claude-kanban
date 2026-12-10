@@ -41,6 +41,38 @@ export async function publishToHerdr($: EngineInterface, session: string, cards:
   if (ran.exitCode === 0) lastToken = token
 }
 
+// Tells Herdr the state of this pane's agent, in the states of the program status protocol
+// (OSC 7501): working, idle, or blocked with the question. Herdr reads Claude Code's state from
+// its screen, and its screen does not show a question in the text of an answer or a wait for a
+// background reviewer. A report decides idle and working; a dialog that Herdr sees on the screen
+// still shows blocked. The reports go one at a time, in the order of the calls, each with a
+// higher seq than the one before. The same report again sends nothing.
+export type AgentState = 'working' | 'idle' | 'blocked'
+let lastReport = ''
+let lastSeq = 0
+// A failed report is sent again with the next report. A Herdr with no report-agent, or a pane it
+// does not know, fails each time: after three failures in a row, the session sends no more. The
+// last report that Herdr took then stays until the agent exits.
+let failedReports = 0
+const MAX_FAILED_REPORTS = 3
+let reports: Promise<void> = Promise.resolve()
+export function reportState($: EngineInterface, state: AgentState, message = '') {
+  reports = reports.then(() => sendState($, state, message)).catch(() => undefined)
+  return reports
+}
+async function sendState($: EngineInterface, state: AgentState, message: string) {
+  const key = `${state}\n${message}`
+  if (key === lastReport || failedReports >= MAX_FAILED_REPORTS) return
+  const here = await findPane($)
+  if (!here) return
+  lastSeq = Math.max(Math.floor(await $.clock.now()), lastSeq + 1)
+  const text = message ? ['--message', message] : []
+  const ran = await $.process.run(['herdr', 'pane', 'report-agent', here.pane, '--source', 'custom:kanban', '--agent', 'claude', '--state', state, '--seq', String(lastSeq), ...text], { timeoutMs: 5000 })
+  const isSent = ran.exitCode === 0
+  lastReport = isSent ? key : ''
+  failedReports = isSent ? 0 : failedReports + 1
+}
+
 // The board files of the panes that Herdr no longer has, a day after their last write. Herdr can
 // give a pane id out again, so a file of a live pane stays.
 const PRUNE_AFTER_MS = 24 * 3600_000
@@ -92,7 +124,7 @@ async function branchOf($: EngineInterface, folder: string) {
   return branch
 }
 
-type BoardFile = { tab?: string; token?: string; cards?: Card[]; question?: string; options?: string[]; updatedAt?: number; lastToolAt?: number; feed?: FeedItem[] }
+type BoardFile = { session?: string; tab?: string; token?: string; cards?: Card[]; question?: string; options?: string[]; updatedAt?: number; lastToolAt?: number; feed?: FeedItem[] }
 
 // The ticket tabs of this pane's workspace, each with its agent's status and board, and the ids
 // of all open tabs. Herdr is the source: a closed tab drops out, and a ticket whose agent has no
@@ -151,6 +183,104 @@ export async function readTickets($: EngineInterface): Promise<{ tickets: Ticket
     })
   }
   return { tickets, openTabs, isHidden: false, isCommander: isCommander(own), label: own }
+}
+
+// The environment variable that gives a ticket's agent the pane of the session that opened it.
+const LAUNCHER_ENV = 'KANBAN_LAUNCHER_PANE'
+
+export type Member = { role: 'launcher' | 'ticket'; id: string; title: string; name: string; tab: string; status: string; branch: string; folder: string; isSelf: boolean }
+
+// The name of each Claude session on this machine, by session id, as Claude Code lists them for
+// its messages. Names are unique among live sessions: the name of an ended session can come again.
+async function sessionNames($: EngineInterface) {
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${await $.env.get('HOME')}/.claude`
+  const folder = `${config}/sessions`
+  const names = new Map<string, string>()
+  const files = await $.fs.list(folder).catch(() => [])
+  for (const f of files.filter(f => f.kind === 'file' && f.name.endsWith('.json'))) {
+    const entry = await $.fs
+      .read(`${folder}/${f.name}`)
+      .then(text => JSON.parse(String(text)) as { sessionId?: string; name?: string })
+      .catch(() => undefined)
+    if (entry?.sessionId && entry.name) names.set(entry.sessionId, entry.name)
+  }
+  return names
+}
+
+// The sessions of this pane's batch, each with the name to message it by: the session that opened
+// the ticket tabs, and each ticket tab of this workspace. A ticket's agent finds its launcher by
+// the pane in its environment. Another session is the launcher when `isLauncher` says so, else the
+// commander tab of the workspace is. Undefined outside Herdr, or when Herdr did not answer.
+export async function readTeam($: EngineInterface, isLauncher: boolean): Promise<Member[] | undefined> {
+  const here = await findPane($)
+  if (!here?.workspace) return undefined
+  const tabs = await herdrList<HerdrTab>($, 'tab')
+  const agents = await herdrList<HerdrAgent>($, 'agent')
+  if (!tabs || !agents) return undefined
+  const panes = (await herdrList<HerdrPane>($, 'pane')) ?? []
+  const names = await sessionNames($)
+  const own = await $.session.id()
+  // A file of another tab is of an older session whose pane id Herdr gave out again.
+  const sessionOf = async (pane: string, tab: string) => {
+    const file = (await $.fs
+      .read(`${here.folder}/${pane}.json`)
+      .then(text => JSON.parse(String(text)) as BoardFile)
+      .catch(() => undefined))
+    return file?.tab === tab ? file.session : undefined
+  }
+  const nameOf = async (pane: string, tab: string, fallback: string) => {
+    const session = pane === here.pane ? own : await sessionOf(pane, tab)
+    return (session && names.get(session)) || fallback
+  }
+  const ownLabel = tabs.find(t => t.tab_id === here.tab)?.label ?? ''
+  const isTicket = TICKET_TAB.test(ownLabel)
+  const commander = tabs.find(t => t.workspace_id === here.workspace && isCommander(t.label))
+  const launcherPane = isTicket ? await $.env.get('KANBAN_LAUNCHER_PANE')
+    : isLauncher ? here.pane
+    : agents.find(a => a.tab_id === commander?.tab_id)?.pane_id
+  const team: Member[] = []
+  const launcherAgent = agents.find(a => a.pane_id === launcherPane)
+  if (launcherPane && (launcherAgent || !isTicket)) {
+    const tab = launcherAgent?.tab_id ?? here.tab ?? ''
+    const label = tabs.find(t => t.tab_id === tab)?.label ?? ''
+    team.push({ role: 'launcher', id: '', title: label, name: await nameOf(launcherPane, tab, ''), tab, status: launcherAgent?.agent_status ?? '', branch: '', folder: '', isSelf: launcherPane === here.pane })
+  }
+  for (const tab of tabs.filter(t => t.workspace_id === here.workspace && TICKET_TAB.test(t.label))) {
+    const { id, title } = ticketLabel(tab.label)
+    const inTab = agents.filter(a => a.tab_id === tab.tab_id)
+    const agent = inTab.find(a => a.name === id.toLowerCase()) ?? inTab[0]
+    const shell = panes.find(p => p.tab_id === tab.tab_id && !p.agent)
+    const folder = shell?.foreground_cwd ?? shell?.cwd ?? ''
+    team.push({
+      role: 'ticket',
+      id,
+      title,
+      // A tab with no agent has no session to message.
+      name: agent ? await nameOf(agent.pane_id, tab.tab_id, id) : '',
+      tab: tab.tab_id,
+      status: agent?.agent_status ?? 'none',
+      branch: folder ? await branchOf($, folder) : '',
+      folder,
+      isSelf: tab.tab_id === here.tab,
+    })
+  }
+  return team
+}
+
+// The team as the agent reads it from the team tool.
+export function teamText(team: Member[] | undefined) {
+  if (!team) return 'Run this tool in a Claude Code session inside Herdr.'
+  if (!team.some(m => m.role === 'ticket')) return 'This workspace has no ticket tabs.'
+  const line = (m: Member) => {
+    const who = m.role === 'launcher' ? `launcher (tab "${m.title}")` : `${m.id}: ${m.title}`
+    const name = m.name ? `name "${m.name}"` : 'no session name found'
+    const where = [m.status && `agent ${m.status}`, m.branch && `branch ${m.branch}`, m.folder && `folder ${m.folder}`].filter(Boolean).join(', ')
+    return `- ${who} · ${m.isSelf ? 'you' : name}${where ? ` · ${where}` : ''}`
+  }
+  return [
+    'The sessions of this batch. Send a message with the SendMessage tool, to: the name.',
+    ...team.map(line),
+  ].join('\n')
 }
 
 // True when Claude waits for background work. Only two lines of the screen tell it: the last
@@ -263,9 +393,11 @@ export async function openTicketTab($: EngineInterface, ticket: { id: string; ti
     tab = made.result?.tab?.tab_id
     const shell = made.result?.root_pane?.pane_id
     if (!tab || !shell) throw new Error('Herdr made no tab.')
-    const agent = (await herdr($, ['pane', 'split', shell, '--direction', 'right', '--cwd', ticket.cwd, '--no-focus', ...env])).result?.pane?.pane_id
+    // The agent knows the pane of the session that opened it: its team lists that session.
+    const launcher = ['--env', `${LAUNCHER_ENV}=${here.pane}`]
+    const agent = (await herdr($, ['pane', 'split', shell, '--direction', 'right', '--cwd', ticket.cwd, '--no-focus', ...env, ...launcher])).result?.pane?.pane_id
     if (!agent) throw new Error('Herdr made no pane for the agent.')
-    return (await startClaude($, { pane: agent, name: ticket.id.toLowerCase(), prompt: ticket.prompt, opened: `Opened ${label} in tab ${tab}` })).text
+    return (await startClaude($, { pane: agent, name: ticket.id.toLowerCase(), session: ticket.id, prompt: ticket.prompt, opened: `Opened ${label} in tab ${tab}` })).text
   } catch (error) {
     // A tab with no agent would stand for the ticket and block the next try.
     if (tab) await herdr($, ['tab', 'close', tab]).catch(() => undefined)
@@ -298,7 +430,7 @@ export async function openOperation($: EngineInterface, operation: { name: strin
     // Herdr names each agent once, with 1 to 32 lowercase letters, digits and '-', a letter first.
     // The workspace id keeps the name unique, and the prefix keeps it apart from a ticket's agent.
     const name = `op-${workspace}-${label}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32).replace(/-+$/, '')
-    const started = await startClaude($, { pane, name, prompt: operation.prompt, opened: `Opened the operation ${label} in workspace ${workspace}` })
+    const started = await startClaude($, { pane, name, session: label, prompt: operation.prompt, opened: `Opened the operation ${label} in workspace ${workspace}` })
     // Claude that waits for the person, or is slow to start, keeps the workspace.
     if (started.failure && started.failure !== 'agent_not_ready' && started.failure !== 'timeout') throw new Error(`Claude did not start: ${started.message}`)
     await herdr($, ['workspace', 'focus', workspace]).catch(() => undefined)
@@ -313,12 +445,13 @@ export async function openOperation($: EngineInterface, operation: { name: strin
 // Starts Claude in a shell pane, and types the prompt into it. Each failure returns and keeps the
 // pane: Claude can still be starting, or wait for the person. `opened` starts each answer. A
 // failure to start also gives herdr's code and message.
-async function startClaude($: EngineInterface, agent: { pane: string; name: string; prompt: string; opened: string }): Promise<{ text: string; failure?: string; message?: string }> {
+// `session` is the name of the Claude session: other sessions send it messages by that name.
+async function startClaude($: EngineInterface, agent: { pane: string; name: string; session: string; prompt: string; opened: string }): Promise<{ text: string; failure?: string; message?: string }> {
   // Claude reads a backslash at the end of a line as "go on to the next line".
   const prompt = agent.prompt.trim().replace(/\\+$/, '').trim()
   const left = prompt ? ` Send it this prompt yourself: ${prompt}` : ''
   try {
-    await herdr($, ['agent', 'start', agent.name, '--kind', 'claude', '--pane', agent.pane, '--timeout', '60000'], 70_000)
+    await herdr($, ['agent', 'start', agent.name, '--kind', 'claude', '--pane', agent.pane, '--timeout', '60000', '--', '--name', agent.session], 70_000)
   } catch (error) {
     const failure = (error as { code?: string }).code ?? 'failed'
     const { message } = error as Error
@@ -390,8 +523,23 @@ export function plainText(text: string, max: number): string {
 // The question in an agent's last answer, as one plain line: its last paragraph that ends in a
 // question mark, else its last paragraph. A list of the choices can follow the question. A
 // heading or a code block is no question.
+// A paragraph that asks: it ends in a question mark, also in bold or before a short note in
+// brackets ("Go on? (yes/no)"), or its first line does and only list items follow in it.
+const isListItem = (p: string) => /^\s*(?:[-*]|\d+[.)])\s/.test(p)
+const endsInQuestion = (line: string) => /\?(?:\*{1,2}|_{1,2})?(?:\s*\([^()]{1,40}\))?\s*$/.test(line.trim())
+const asks = (p: string) => {
+  if (/^\s*(#+\s|```|    )/.test(p)) return false
+  const [first = '', ...rest] = p.trim().split('\n')
+  return endsInQuestion(p) || (endsInQuestion(first) && rest.length > 0 && rest.every(isListItem))
+}
 export const lastAsk = (answer: string) => {
   const paragraphs = answer.trim().split(/\n\s*\n/)
-  const asks = (p: string) => p.trim().endsWith('?') && !/^\s*(#+\s|```|    )/.test(p)
   return plainText(paragraphs.findLast(asks) ?? paragraphs.at(-1) ?? '', 200)
+}
+
+// The question that an answer stops on, or '': its last paragraph that asks. Notes and the details
+// of the choices can follow the question. A question inside a paragraph that goes on is no question.
+export const closingAsk = (answer: string) => {
+  const ask = answer.trim().split(/\n\s*\n/).findLast(asks)
+  return ask ? plainText(ask, 200) : ''
 }
