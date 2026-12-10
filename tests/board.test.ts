@@ -262,6 +262,14 @@ test('inside Herdr the agent reports working, idle, or blocked on its question, 
   on('fs.read', async () => {
     throw new Error('missing')
   })
+  on('tool.register', async () => ({ value: undefined }) as never)
+  on('command.register', async () => ({ value: { command: 'kanban' } }) as never)
+  on('ui.close', async () => ({ value: undefined }) as never)
+  on('session.start', async (_, e) => ({ cwd: e.cwd }) as never)
+  // A shell that an earlier module of the plugin started: the session state has it, this module does not.
+  let oldShell: Record<string, number> | undefined
+  on('state.set', { plugin: 'kanban', key: 'turnState' }, async (_, e, next) =>
+    next(oldShell ? { ...e, value: { ...e.value, shells: { ...e.value.shells, ...oldShell } } } : e))
   const turn = async (id: string, answer: string, reason = 'answer') => {
     await $.turn.start({ text: 'go', turnId: id } as never)
     await $.turn.complete({ answer, reason, isAborted: reason !== 'answer', turnId: id, durationMs: 1 } as never)
@@ -297,6 +305,19 @@ test('inside Herdr the agent reports working, idle, or blocked on its question, 
   await flush()
   expect(states).toEqual(['working'])
   await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: '<task-notification><tool-use-id>t-stack</tool-use-id><status>completed</status></task-notification>' }] } } as never).catch(() => undefined)
+  await flush()
+  expect(states).toEqual(['working', 'idle'])
+
+  // After a reload, the new module takes the kept state: a shell that the old module started keeps
+  // the session at work until its notification.
+  oldShell = { 't-old': await clock.now() }
+  await turn('t5q', 'Ready.')
+  oldShell = undefined
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+  states.length = 0
+  await turn('t5r', 'The stack starts.')
+  expect(states).toEqual(['working'])
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: '<task-notification><tool-use-id>t-old</tool-use-id><status>completed</status></task-notification>' }] } } as never).catch(() => undefined)
   await flush()
   expect(states).toEqual(['working', 'idle'])
   states.length = 0
@@ -388,17 +409,18 @@ test("a ticket's agent lists its batch with the name of each session, and its pr
     '- ABC-3: Add the API · name "ABC-3" · agent blocked, branch hunter-abc-3, folder /repo/abc-3',
   ])
 
-  // Once the board reads its tab, the system prompt of a ticket's agent says when to message.
+  // The first prompt waits for the first read of the tab: the system prompt of a ticket's agent
+  // says when to message, and to send its question to the launcher when it stops on one.
   const rules = async () => (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as never)).sections.find(s => s.id === 'kanban:team')?.text ?? ''
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
-  await clock.advance(2000)
   const ticket = await rules()
-  expect([ticket.includes('works on ticket ABC-2'), ticket.includes('mcp__kanban__team'), ticket.includes('ask the launcher')]).toEqual([true, true, true])
+  expect([ticket.includes('works on ticket ABC-2'), ticket.includes('mcp__kanban__team'), ticket.includes('ask the launcher'), ticket.includes('When you stop on a question to the person, first send the question')]).toEqual([true, true, true, true])
 
   // The launcher of the tabs gets its own rules, and lists itself as you.
   env = { ...env, HERDR_PANE_ID: 'w1:p1', HERDR_TAB_ID: 'w1:t1', KANBAN_LAUNCHER_PANE: '' }
   await clock.advance(2000)
-  expect((await rules()).includes('This session opened ticket tabs')).toBe(true)
+  const launcher = await rules()
+  expect([launcher.includes('This session opened ticket tabs'), launcher.includes('Do not answer a question about what the app must do')]).toEqual([true, true])
   const own = String((await $.tool.call({ tool: 'mcp__kanban__team' } as never)).result)
   expect(own.split('\n')[1]).toBe('- launcher (tab "⌘ Batch") · you · agent idle')
 })

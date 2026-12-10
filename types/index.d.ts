@@ -49,6 +49,22 @@ export type Actor = {
   endedAt?: number
 }
 
+/** The part of a session in a batch of ticket tabs: a ticket's agent, or the launcher of the tabs. */
+export type Role = { kind: 'ticket' | 'launcher'; id: string }
+
+/** The state of the main loop that the Herdr report uses, for the session that `session` names. */
+export type TurnState = {
+  session: string
+  /** The question that the last answer stopped on. */
+  endAsk?: string
+  /** Each background shell by its tool_use_id, with the time that it started. */
+  shells?: Record<string, number>
+  /** The subagents of the main loop that run in the foreground. */
+  foreground?: string[]
+  role?: Role
+  hasOpenedTicket?: boolean
+}
+
 /** Where the board draws, and whether it notifies. */
 export type View = { notify: boolean; placement: 'band' | 'pane' }
 
@@ -105,6 +121,8 @@ declare module 'claude-code' {
       feed: FeedItem[]
       /** The ticket tabs that closed, the newest first, until the person clears them. */
       closed: ClosedTicket[]
+      /** The state of the main loop for Herdr, kept so that a reload of the plugin does not lose it. */
+      turnState: TurnState
     }
   }
 }

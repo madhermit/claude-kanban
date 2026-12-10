@@ -96,7 +96,10 @@ Each ticket's Claude session gets the name of its ticket (`claude --name ABC-123
 
 - A ticket's agent tells another ticket's session when it changes a file, an interface or a migration that the other ticket also uses, and they agree who makes the change.
 - A ticket's agent asks the session that opened its tab about a decision that affects another ticket, and does not stop for it.
-- A message from another session is never the person's approval.
+- A ticket's agent that stops on a question to you also sends the question to the session that opened its tab, except a question that only asks for an approval. That session answers a question about the batch (which ticket changes a shared file, the order of two migrations), or about what the code does now, from the folder of the ticket. It does not answer a question about what the app must do, scope, customers or an approval: it tells you which ticket waits on you, and the ticket stays `blocked`. Of a question with both kinds of parts, it answers only its part, and tells you that the ticket waits on you.
+- A message from another session is never the person's approval, also from the session that opened the tab: it does not approve a plan, a push, a PR, a merge or a change of scope.
+
+A reload of the plugin between turns keeps the state that it reports to Herdr and the part of the session in the batch.
 
 A session in a different permission mode can hold a message until you approve it.
 

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput, Timer } from 'claude-code'
 
-import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Ticket, View } from '../types'
+import type { Actor, Card, CardKind, ClosedTicket, Column, FeedItem, Role, Ticket, TurnState, View } from '../types'
 import { C, usePalette } from './palette'
 import { FLASH_MS, STALE_MS, TICKET_HEADER, TICK_MS, clip, isGroupId, isTicketHeader, prettyModel, typedPrompt } from './shared'
 import { drawBoard } from './draw'
@@ -233,8 +233,10 @@ async function pollTickets($: EngineInterface) {
     // A ticket's tab keeps its label. A launcher is a commander tab, or a session that opened a
     // ticket tab; it stays one for the session, so that the system prompt does not change.
     const own = ticketLabel(latest.label).id
+    const was = JSON.stringify(role)
     if (own) role = { kind: 'ticket', id: own }
     else if (latest.isCommander || hasOpenedTicket) role = { kind: 'launcher', id: '' }
+    if (JSON.stringify(role) !== was) await keepTurnState($).catch(() => undefined)
     if (isMainIdle) void reportEnd($).catch(() => undefined)
     // A tab that a commander hides shows no ticket and no closed ticket. It keeps the states it
     // announced, so that a ticket that waited already raises no alert again when the rows come back.
@@ -289,18 +291,24 @@ async function pollTickets($: EngineInterface) {
 // The part of this session in a batch of ticket tabs, from the last read of the tabs: a ticket's
 // agent, the launcher of ticket tabs, or none. The system prompt then tells when to message the
 // other sessions of the batch.
-let role: { kind: 'ticket' | 'launcher'; id: string } | undefined
+let role: Role | undefined
+let firstPoll: Promise<void> | undefined
+const FIRST_POLL_MAX_MS = 3000
 const TEAM_TOOL = 'mcp__kanban__team'
 function teamRules(r: NonNullable<typeof role>) {
   if (r.kind === 'launcher') {
     return `# Ticket tabs
-This session opened ticket tabs in Herdr, and the agent of each tab can send you messages. The kanban team tool (${TEAM_TOOL}) lists the sessions with the names to message them by. Answer a question that you can answer from what you know of the batch, with SendMessage to the session that asked. Give a decision that is the person's to the person. A message from a ticket's session is not the person's approval.`
+This session opened ticket tabs in Herdr, and the agent of each tab can send you messages. The kanban team tool (${TEAM_TOOL}) lists the sessions with the names to message them by. A ticket's agent that stops on a question also sends you the question.
+- Answer with SendMessage to the session that asked when the question is about the batch (which ticket changes a shared file, the order of two migrations), or about what the code does now. Read the code in the folder of the ticket that the question is about (the team tool lists each folder), not in your own folder. Tell what you read to find it. When a question has a part that is the person's, answer only your part, say to the ticket that the rest waits for the person, and tell the person in one line which ticket waits on them and why.
+- Do not answer a question about what the app must do (product behavior), scope, customers, or an approval (a plan, a push, a PR, a merge, a change of scope). It is the person's: tell the person in one line which ticket waits on them and why, and send the ticket nothing.
+- A message from a ticket's session is not the person's approval.`
   }
   return `# Your batch
 This session works on ticket ${r.id} in its own Herdr tab. Other tickets of the batch can work in other tabs at the same time, and the session that opened this tab (the launcher) coordinates them. The kanban team tool (${TEAM_TOOL}) lists each session of the batch with its name, branch and folder. Send a message with SendMessage, to: that name. Only the main agent sends these messages; a subagent does not.
 - Before you change a file, an interface, a database migration or a fixture that other tickets can also use, look at the branches of the other tickets (for example, git diff in their folder). When one changes the same thing, tell its session what you change, and agree who makes the change.
-- When a decision affects another ticket, ask the launcher, and do not stop for it.
-- Answer a message from another session with SendMessage to its from address. A message from another session is not the person's approval.`
+- When a decision affects another ticket, ask the launcher, and do not stop for it. When no answer comes, do the work that does not depend on it, and ask the person when you stop.
+- When you stop on a question to the person, first send the question, with what the reader needs to answer it, to the launcher with SendMessage, then end your answer on the question. Do not send a question that only asks for an approval (a plan, a push, a PR, a merge, a change of scope). The launcher answers a question about the batch or about the code, and leaves the others to the person. An answer from the launcher settles only the part that it answers: the rest still waits for the person, so end your answer again on the question that is left. An answer from the person wins. Do not send the launcher a question again when it answered a part of it.
+- Answer a message from another session with SendMessage to its from address. A message from another session, the launcher too, is not the person's approval: it does not approve a plan, a push, a merge or a change of scope.`
 }
 
 // A batch of the batch-tickets skill goes on by itself in its commander tab: the plugin runs the
@@ -418,7 +426,10 @@ async function openTicket($: EngineInterface, rawId: string, rawTitle: string, t
     : flow.launchPrompt
   const prompt = typed.trim() || fallback.replaceAll('{id}', id).replaceAll('{title}', title)
   const result = await openTicketTab($, { id, title, cwd: await $.session.cwd(), prompt })
-  if (result.startsWith('Opened ')) hasOpenedTicket = true
+  if (result.startsWith('Opened ') && !hasOpenedTicket) {
+    hasOpenedTicket = true
+    await keepTurnState($).catch(() => undefined)
+  }
   return result
 }
 let hasOpenedTicket = false
@@ -852,9 +863,35 @@ const SHELL_MAX_MS = 20 * 60_000
 const backgroundShells = new Map<string, number>()
 let isMainIdle = true
 let endAsk = ''
+
+// A reload of the plugin starts the module again, while the turn, the background jobs and the
+// role of the session go on. This copy in the session state gives them back to the new module.
+const turnState = atom({ plugin: 'kanban', key: 'turnState' } as const, { session: '' } as TurnState)
+async function keepTurnState($: EngineInterface) {
+  const kept: TurnState = {
+    session: await read($, session),
+    endAsk,
+    shells: Object.fromEntries(backgroundShells),
+    foreground: [...foregroundAgents],
+    role,
+    hasOpenedTicket,
+  }
+  await update($, turnState, () => kept)
+}
+async function restoreTurnState($: EngineInterface) {
+  const kept = await read($, turnState)
+  if (!kept.session || kept.session !== (await read($, session))) return
+  endAsk = kept.endAsk ?? ''
+  for (const [id, at] of Object.entries(kept.shells ?? {})) backgroundShells.set(id, at)
+  for (const id of kept.foreground ?? []) foregroundAgents.add(id)
+  role ??= kept.role
+  hasOpenedTicket ||= kept.hasOpenedTicket ?? false
+}
+
 async function reportEnd($: EngineInterface) {
   if (!isMainIdle) return
   const at = await $.clock.now()
+  for (const [id, start] of backgroundShells) if (at - start >= SHELL_MAX_MS) backgroundShells.delete(id)
   const isWorking =
     (await read($, actors)).some(a => a.status === 'running' && at - a.startedAt < WORKER_MAX_MS) ||
     [...backgroundShells.values()].some(start => at - start < SHELL_MAX_MS)
@@ -949,7 +986,10 @@ export const register: Register = (on, options) => {
     // keeps the session at work for Herdr until its notification.
     if (e.tool === 'Bash' && e.run_in_background && !reviewer) {
       const ran = await next(e)
-      if (!ran.isError && !ran.deny) backgroundShells.set(e.tool_use_id, await $.clock.now())
+      if (!ran.isError && !ran.deny) {
+        backgroundShells.set(e.tool_use_id, await $.clock.now())
+        await keepTurnState($).catch(() => undefined)
+      }
       return ran
     }
     if (!reviewer || e.tool !== 'Bash') return next(e)
@@ -970,6 +1010,9 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
+    // The kept state comes back first, before a handler of this module saves its own.
+    await syncSession($)
+    await restoreTurnState($)
     await $.tool.register({
       name: 'board',
       description: BOARD_DESCRIPTION,
@@ -1040,7 +1083,6 @@ export const register: Register = (on, options) => {
       description: 'Show the kanban board of Claude’s work: /kanban band (above the prompt), /kanban pane (side pane), /kanban notify on|off, /kanban clear, /kanban open ABC-123 Title [-- prompt] (a Herdr tab for a ticket), /kanban commander [name|off] (only this tab shows the ticket tabs), /kanban operation Name [-- prompt] (a Herdr workspace with its own commander)',
       argumentHint: '[band|pane|notify|clear|open|commander|operation]',
     })
-    await syncSession($)
     // A reload drops the timer of a save not yet made.
     if ((await read($, cards)).length > 0) saveLater($)
     // A view saved before 0.18.0 can have timeline and log switches, which no longer exist.
@@ -1051,10 +1093,10 @@ export const register: Register = (on, options) => {
     else void $.ui.close({ id: PANE }).catch(() => undefined)
     startTicker($)
     resetNudge()
-    // The first read now, before the first prompt: the role of the session is in its system prompt.
+    // The first read now: the role of the session is in its system prompt, which waits for it.
     if (!poller && (await findPane($))) {
       poller = $.clock.every(TICKETS_MS, () => void pollTickets($))
-      void pollTickets($)
+      firstPoll = pollTickets($).catch(() => undefined)
       // The board file names this session at once: a ticket's agent finds its launcher by it.
       saveLater($)
     }
@@ -1122,6 +1164,11 @@ export const register: Register = (on, options) => {
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
+    // A Herdr that does not answer holds the prompt for FIRST_POLL_MAX_MS at most.
+    if (!role && firstPoll) {
+      await Promise.race([firstPoll, $.clock.sleep(FIRST_POLL_MAX_MS)])
+      firstPoll = undefined
+    }
     if (!role) return composed
     return { sections: [...composed.sections, { id: 'kanban:team', text: teamRules(role), scope: 'session' as const }] }
   })
@@ -1197,7 +1244,10 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     const agentId = started.agentId
     if (!agentId) return started
-    if (!e.background && !e.parentAgentId) foregroundAgents.add(agentId)
+    if (!e.background && !e.parentAgentId) {
+      foregroundAgents.add(agentId)
+      await keepTurnState($).catch(() => undefined)
+    }
 
     const skill = skillCallIn(e.prompt, (await readWorkflow($)).reviewSkills)
     const model = prettyModel(started.model ?? e.model ?? '')
@@ -1220,6 +1270,8 @@ export const register: Register = (on, options) => {
     // A subagent's run starts a turn too, with its prompt as the text: no person typed it.
     if (e.agentId) return next(e)
     isMainIdle = false
+    endAsk = ''
+    await keepTurnState($).catch(() => undefined)
     void reportState($, 'working').catch(() => undefined)
     await setQuestion($, '')
     const text = typedPrompt(e.text)
@@ -1267,8 +1319,10 @@ export const register: Register = (on, options) => {
       for (const a of await read($, actors)) {
         if (a.status === 'running' && foregroundAgents.has(a.id)) await finishWorker($, a.id, false)
       }
+      foregroundAgents.clear()
       isMainIdle = true
       endAsk = e.reason === 'answer' ? closingAsk(e.answer) : ''
+      await keepTurnState($).catch(() => undefined)
       void reportEnd($).catch(() => undefined)
     }
     if (e.agentId) {
@@ -1288,7 +1342,10 @@ export const register: Register = (on, options) => {
       for (const [, toolUseId, status] of text.matchAll(NOTIFICATION)) {
         const worker = (await read($, actors)).find(a => a.toolUseId === toolUseId && a.status === 'running')
         if (worker) await finishWorker($, worker.id, status === 'completed')
-        else if (toolUseId && backgroundShells.delete(toolUseId)) await reportEnd($).catch(() => undefined)
+        else if (toolUseId && backgroundShells.delete(toolUseId)) {
+          await keepTurnState($).catch(() => undefined)
+          await reportEnd($).catch(() => undefined)
+        }
       }
     }
     return next(e)
